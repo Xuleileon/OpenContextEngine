@@ -25,6 +25,7 @@ from languages import adapter_manifest, source_units
 from languages.files import discover_snapshot
 from evidence import EvidenceEngine
 from writer_lock import acquire_writer_lock
+from workspace_gc import WorkspaceGC, register_workspace
 
 
 def digest(value):
@@ -134,6 +135,14 @@ class LiveIndex:
         else:
             self.vector_store = VectorStore(self.state, self.dimensions, self.cache_bytes)
         self.unit_store = UnitStore(self.state, text_store=self.vector_store if shared else None)
+        self.workspace_gc = None
+        default_parents = (Path.home()/'.cache'/'opencontextengine', Path.home()/'.cache'/'reponerve')
+        if shared and config.get('managedWorkspace', self.state.parent in default_parents):
+            try:
+                if register_workspace(self.state, self.root):
+                    self.workspace_gc = WorkspaceGC(self.state, directory.parent)
+            except OSError:
+                pass  # Registration is optional for search and can retry on the next open.
         self.thread = threading.Thread(target=self._run, name='repository-index', daemon=True)
 
     def scan_details(self, *, fresh=False):
@@ -176,6 +185,8 @@ class LiveIndex:
             self.lock_file.close()
 
     def status(self):
+        if self.workspace_gc:
+            self.workspace_gc.schedule()
         with self.condition:
             return {'status': self.phase, 'mode': 'live', 'root': str(self.root),
                     'generation': self.generation.info if self.generation else self.saved_info,
@@ -188,6 +199,8 @@ class LiveIndex:
         return inspect_coverage(self, path, limit=limit, cursor=cursor)
 
     def enter_query(self):
+        if self.workspace_gc:
+            self.workspace_gc.schedule()
         with self.condition:
             self.active_queries += 1
             self.last_activity = time.monotonic()

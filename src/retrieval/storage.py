@@ -138,6 +138,13 @@ class VectorStore:
         self.pins.add(result)
         return result
 
+    def _drop_shard(self, db, name):
+        path = shard_path(self.directory, name)
+        db.execute('DELETE FROM vectors WHERE key IN (SELECT key FROM vector_locations WHERE shard=?)', (name,))
+        db.execute('DELETE FROM vector_locations WHERE shard=?', (name,))
+        path.unlink(missing_ok=True)
+        self.validated.pop(name, None)
+
     def collect(self, current_references):
         protected = {name for name,row in current_references}
         for matrix in list(self.pins):
@@ -151,10 +158,7 @@ class VectorStore:
                 known.add(name)
                 if total <= self.budget or name in protected:
                     continue
-                db.execute('DELETE FROM vectors WHERE key IN (SELECT key FROM vector_locations WHERE shard=?)',(name,))
-                db.execute('DELETE FROM vector_locations WHERE shard=?',(name,))
-                shard_path(self.directory,name).unlink(missing_ok=True)
-                self.validated.pop(name, None)
+                self._drop_shard(db, name)
                 total -= sizes.get(name,0)
             if total > self.budget and legacy:
                 # Legacy entries have no recency information. Current vectors have

@@ -57,7 +57,7 @@ export function createWorkspaceManager({root, state} = {}, {configure = serviceC
       }
       const workspaceState = state && (fixedRoot ? state : join(resolve(state),
         createHash('sha256').update(repository).digest('hex').slice(0, 24)));
-      const worker = start(configure({root:repository, state:workspaceState}));
+      const worker = start(configure({root:repository, state:workspaceState, managedWorkspace:!fixedRoot || !state}));
       entry = {worker, lastUsed:Date.now(), settled:false};
       workers.set(repository, entry);
       const remove = () => {if (workers.get(repository) === entry) workers.delete(repository);};

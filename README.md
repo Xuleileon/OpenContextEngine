@@ -43,6 +43,8 @@ Version **0.1.9** reduces idle CPU and memory use, reuses unchanged source and i
 
 Version **0.1.10** shares immutable code text and embeddings across overlapping workspaces, prioritizes updates to existing indexes over first-time builds, and adds file and directory coverage checks to `index_status`. Parent and child workspaces keep their own search scope. The first synchronization of an existing index builds canonical-path vectors once; later overlapping workspaces reuse them. [Coverage and shared-cache settings →](docs/QUICKSTART.md#index-coverage)
 
+Version **0.1.11** automatically retires cached indexes for deleted worktrees. A search or status request starts a seven-day grace period on first detecting a missing directory. Reopening the directory cancels cleanup. Other workspaces keep their shared vectors. [How cleanup works →](docs/QUICKSTART.md#deleted-workspaces)
+
 Install from npm, then expand your client's guide. Model settings are shared across clients on the same machine.
 
 <details open>

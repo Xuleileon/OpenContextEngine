@@ -32,7 +32,7 @@ open-context-engine setup --python "C:\Program Files\Python312\python.exe"
 
 Use native absolute project paths such as `C:\Users\you\project` in MCP calls. Generated MCP JSON escapes backslashes automatically.
 
-For internal builds, maintainers can create an archive with `npm pack` and install it with `npm install -g /path/to/open-context-engine-0.1.10.tgz`. See the [release checklist](https://github.com/AnnaSuSu/OpenContextEngine/blob/main/docs/RELEASING.md).
+For internal builds, maintainers can create an archive with `npm pack` and install it with `npm install -g /path/to/open-context-engine-0.1.11.tgz`. See the [release checklist](https://github.com/AnnaSuSu/OpenContextEngine/blob/main/docs/RELEASING.md).
 
 The CLI and package are named `open-context-engine`. The previous `opencontextengine` command remains an alias. Existing configuration and cache directories keep their paths, so saved keys and indexes are reused.
 
@@ -218,6 +218,14 @@ Searches are serialized with a bounded queue of 16 active/waiting requests and a
 When model weights change under the same name, increment `OCE_EMBEDDING_REVISION`. A different provider, model name, or dimension count also invalidates vector reuse. Other models need separate compatibility and quality validation.
 
 Optional Go type analysis can be enabled with `OCE_LANGUAGE_OPTIONS='{"go":{"mode":"types"}}'`; the default uses syntax-based analysis. `OCE_PYTHON` selects an existing Python environment with the required dependencies; normal CLI installations use the runtime created by setup.
+
+### Deleted workspaces
+
+Starting in 0.1.11, workers record the canonical source path in `workspace.json` inside each automatically named cache directory. This includes automatic mode with a custom `--state` parent. An explicit `--root` paired with an explicit `--state` stays under manual control. Older indexes register when next opened, even on a cache hit. A directory hash alone cannot establish that a project has disappeared.
+
+Search and status calls schedule a background check of registered paths under the same cache parent. The first observation of a missing root starts a seven-day grace period. The next check after that period verifies the absence again before removing the local index and releasing shared data. A detected return cancels the timer. There is no cleanup while the service is idle. A project that still exists can go unused indefinitely.
+
+Checks skip busy writers, inaccessible paths and invalid registrations. Cleanup retains shared shards and source text referenced by other workspaces and protects in-progress builds. The small writer lock may remain in an otherwise empty cache directory. If a disk stays disconnected for seven days, a later request can retire its cache. Opening that project again rebuilds the index from source.
 
 ## Share one worker across clients
 

@@ -8,7 +8,7 @@ import { projectRoot, loadEnvironment } from './config.mjs';
 import { defaultPython, venvPython, pythonInvocation } from './runtime.mjs';
 import { embeddingTransportConfig, remoteRerankerConfig, rerankerExecutionTransport } from './eval/remote-models.mjs';
 
-export function serviceConfig({root, state, port = 0} = {}, environment = process.env) {
+export function serviceConfig({root, state, port = 0, managedWorkspace = !state} = {}, environment = process.env) {
   const env = loadEnvironment(environment);
   const embedding = embeddingTransportConfig(env);
   const reranker = remoteRerankerConfig(env), runtime = rerankerExecutionTransport(env);
@@ -25,6 +25,8 @@ export function serviceConfig({root, state, port = 0} = {}, environment = proces
       ...(env.TIKTOKEN_CACHE_DIR ? {TIKTOKEN_CACHE_DIR:env.TIKTOKEN_CACHE_DIR} : {})},
     config: {root: repository, state: state ? resolve(state) : repository
       ? defaultState : resolve(projectRoot, '.pilot-state/reponerve/index'),
+    // Keep the default worker handshake compatible with already-open launchers.
+    ...(state ? {managedWorkspace:Boolean(repository && managedWorkspace)} : {}),
     serviceKey: env.OCE_API_KEY || randomBytes(32).toString('hex'), port,
     embeddingUrl: embedding.requestBaseUrl, embeddingIdentity: embedding.baseUrl,
     embeddingKey: env.EMBEDDING_API_KEY,

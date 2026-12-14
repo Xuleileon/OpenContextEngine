@@ -37,6 +37,7 @@ test('Workspace routing canonicalizes aliases, deduplicates concurrent starts an
   assert.equal(started.length,2);
   assert.notEqual(started[0].settings.state,started[1].settings.state);
   assert.equal(started[0].settings.root,await realpath(first));
+  assert.equal(started[0].settings.managedWorkspace,true);
   ready({baseUrl:'fixture'});
   assert.equal(await a,await b);
   await c;
@@ -63,6 +64,7 @@ test('Fixed workspace mode accepts its own path and refuses switching projects',
   await assert.rejects(manager.get(second),/fixed to --root/);
   assert.equal(started.length,1);
   assert.equal(started[0].settings.state,join(dir,'fixed-state'));
+  assert.equal(started[0].settings.managedWorkspace,false);
 });
 
 test('Failed startup is cleaned up and a later call can retry', async t => {

@@ -210,6 +210,8 @@ test('Independent automatic MCP processes share one writer across projects and s
     assert.match(two.content[0].text, /first_project/);
     assert.match(different.content[0].text, /second_project/);
     assert.doesNotMatch(different.content[0].text, /first_project/);
+    const registration = JSON.parse(await readFile(join(paths[0], 'workspace.json'), 'utf8'));
+    assert.deepEqual(registration, {root:await realpath(root), missingSince:null});
     const before = await record(paths[0]), otherRecord = await record(paths[1]);
     await assertNoWindowsConsole(before.pid);
     assert.notEqual(before.pid, otherRecord.pid);

@@ -3,6 +3,7 @@ from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
+import stat
 import time
 import uuid
 
@@ -95,12 +96,18 @@ class SharedVectorStore(VectorStore):
         temporary.write_text(json.dumps(data))
         temporary.replace(self.manifest)
 
-    def collect(self, references):
-        # The caller holds build_guard. Each manifest protects disk restoration;
-        # local matrix pins also protect searches on previous generations.
-        self.retain(references)
+    def protected_data(self):
+        """Read all leases under the pool writer lock, including paused builds."""
         vectors, texts = set(), set()
-        for path in (self.state/'build-pins').glob('*.json'):
+        retired = []
+        pins_dir = self.state/'build-pins'
+        try:
+            pin_files = list(pins_dir.iterdir())
+        except FileNotFoundError:
+            pin_files = []
+        for path in pin_files:
+            if path.suffix != '.json':
+                continue
             try:
                 probe = acquire_writer_lock(path.with_suffix('.lock'))
             except WriterBusy:
@@ -115,21 +122,52 @@ class SharedVectorStore(VectorStore):
                 path.unlink(missing_ok=True)
                 probe.close()
                 remove_lock_file(path.with_suffix('.lock'))
-        for path in self.manifests.glob('*.json'):
+        for path in self.manifests.iterdir():
+            if path.suffix != '.json':
+                continue
             check()
             try:
                 data = json.loads(path.read_text())
                 if (not isinstance(data, dict) or not Path(data['workspaceState']).is_absolute()
                         or path.name != fingerprint(data['workspaceState'])+'.json'
-                        or not isinstance(data['vectorShards'], list) or not isinstance(data['textKeys'], list)):
+                        or not isinstance(data['vectorShards'], list) or not isinstance(data['textKeys'], list)
+                        or not all(isinstance(name, str) for name in data['vectorShards'])
+                        or not all(isinstance(key, str) for key in data['textKeys'])):
                     raise ValueError('Invalid shared workspace manifest')
             except (ValueError, KeyError, TypeError):
                 raise OSError('Cannot verify shared workspace references') from None
-            if not (Path(data['workspaceState'])/'current.json').is_file():
-                path.unlink()
+            try:
+                pointer = (Path(data['workspaceState'])/'current.json').stat()
+            except FileNotFoundError:
+                retired.append((path, data))
                 continue
+            if not stat.S_ISREG(pointer.st_mode):
+                raise OSError('Invalid workspace pointer')
             vectors.update(data['vectorShards'])
             texts.update(data['textKeys'])
+        return vectors, texts, retired
+
+    def reclaim_retired(self):
+        """Release only retired references, even when the cache is under budget."""
+        vectors, texts, retired = self.protected_data()
+        if retired:
+            obsolete = {name for _, data in retired for name in data['vectorShards']} - vectors
+            unused = {key for _, data in retired for key in data['textKeys']} - texts
+            with closing(self.open()) as db:
+                for name in obsolete:
+                    self._drop_shard(db, name)
+                db.executemany('DELETE FROM source_texts WHERE key=?', ((key,) for key in unused))
+                db.commit()
+            # Leave the manifests for a retry if any preceding step failed.
+            for path, _ in retired:
+                path.unlink(missing_ok=True)
+        return vectors, texts
+
+    def collect(self, references):
+        # The caller holds build_guard. Each manifest protects disk restoration;
+        # local matrix pins also protect searches on previous generations.
+        self.retain(references)
+        vectors, texts = self.reclaim_retired()
         # Do not reclaim data if a manifest is unreadable: fail closed instead.
         with closing(self.open()) as db:
             source_bytes = db.execute('SELECT coalesce(sum(length(cast(text AS BLOB))),0) FROM source_texts').fetchone()[0]
