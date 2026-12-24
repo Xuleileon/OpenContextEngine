@@ -18,12 +18,22 @@ from reranker import rerank_pairs
 VERSION = 'evidence-v2'
 
 
+_EXEC_CONFIG_PATH = re.compile(
+    r'(?:^|/)(?:dockerfile(?:\.[^/]+)?|makefile|justfile|procfile)$'
+    r'|\.(?:sql|ya?ml|toml|tf|hcl|sh|bash|ps1|prisma|graphql|proto|dockerfile)$'
+    r'|(?:^|/)(?:capabilities|schemas|workflows)/[^/]+\.json$'
+)
+
+
 def source_role(unit):
     path = unit['path'].lower()
     if re.search(r'(^|/)(tests?|__tests__|fixtures)(/|$)|(^|/)test_[^/]+|[._](test|spec)\.', path):
         return 'test'
-    if (unit.get('language') == 'text'
-            or re.search(r'(^|/)(docs?|examples?|\.agents|\.claude|\.cursor|\.codex)/|\.(md|rst|txt)$', path)):
+    if re.search(r'(^|/)(docs?|examples?|\.agents|\.claude|\.cursor|\.codex)/|\.(md|rst|txt)$', path):
+        return 'documentation'
+    if _EXEC_CONFIG_PATH.search(path):
+        return 'implementation'
+    if unit.get('language') == 'text':
         return 'documentation'
     return 'implementation'
 
@@ -41,8 +51,13 @@ def is_auxiliary_code(path):
     return bool(re.search(r'(^|/)(scripts|migrations|alembic|seeds)(/|$)|\.sql$', lower))
 
 
+def is_demo_scaffold(path):
+    lower = path.lower()
+    return bool(re.search(r'(^|/)(preview|demo|mocks|benchmarks)(/|$)', lower))
+
+
 def requested_auxiliary(query):
-    return bool(re.search(r'\b(scripts?|migrations?|alembic|sql|seed)\b|脚本|迁移|批处理|建表', query, re.I))
+    return bool(re.search(r'\b(scripts?|migrations?|alembic|sql|seed|rls|preview|demo|mock|benchmark)\b|脚本|迁移|批处理|建表|行级权限|表结构|演示|截图', query, re.I))
 
 
 def requested_languages(query):
@@ -157,8 +172,12 @@ class EvidenceEngine(Engine):
         def substance(uid):
             base = (1.0 if declarations and self.units[uid]['kind'] in {'type', 'interface', 'type-alias'}
                     else self.substance(uid))
-            if not want_aux and self.roles[uid] == 'implementation' and is_auxiliary_code(self.units[uid]['path']):
-                return base * .55
+            if not want_aux and self.roles[uid] == 'implementation':
+                path = self.units[uid]['path']
+                if is_demo_scaffold(path):
+                    return base * .45
+                if is_auxiliary_code(path):
+                    return base * .55
             return base
         intent = plan['intent']
         languages = requested_languages(intent)
@@ -327,7 +346,7 @@ class EvidenceEngine(Engine):
                 if uid in selected_set:
                     continue
                 unit_path = self.units[uid]['path']
-                if file_cap is not None and path_tokens[unit_path] >= file_cap:
+                if file_cap is not None and path_tokens[unit_path] > 0 and path_tokens[unit_path] + self.costs[uid] > file_cap:
                     continue
                 bundle = [uid]
                 if self.roles[uid] == primary == 'implementation':
@@ -352,11 +371,16 @@ class EvidenceEngine(Engine):
                             bundle.append(i)
                             extra_cost += self.costs[i]
                 cost = sum(self.costs[i] for i in bundle)
+                if file_cap is not None and path_tokens[unit_path] > 0 and path_tokens[unit_path] + cost > file_cap:
+                    bundle, cost = [uid], self.costs[uid]
                 if spent + cost > (budget if limit is None else limit):
                     bundle, cost = [uid], self.costs[uid]
                 if spent + cost > (budget if limit is None else limit):
                     continue
-                values = [value(col, uid) + .3 * corroboration[col, uid] for col in range(len(queries))]
+                # Guard corroboration so dead (0.0/0.01) callees are never pulled in by test edges alone.
+                unit_max = max(scores[col, uid] for col in range(len(queries)))
+                values = [value(col, uid) + (.3 * corroboration[col, uid] if unit_max >= .03 else 0.0)
+                          for col in range(len(queries))]
                 merit = values[q] if q is not None else max(v / (1 + covered[col]) for col, v in enumerate(values))
                 merit /= 1 + .35 * path_counts[unit_path] + .8 * symbol_counts[self.units[uid]['symbol']]
                 if merit > 0:
@@ -393,20 +417,33 @@ class EvidenceEngine(Engine):
                 pass
             for q in facets:
                 choose(primary_ids, q, 'primary', ceiling * .85, file_cap=soft_file_cap)
-            # Fill remaining primary budget with high-relevance primary units before
-            # falling back to mixed docs/tests, so skill/guide docs don't crowd out code.
+            # Fill remaining primary budget with diverse high-relevance primary units first,
+            # then distinct unseen relevant primary files, before falling back to mixed docs/tests.
             strong_primary = [i for i in primary_ids
                               if max(scores[q, i] for q in range(len(queries))) >= .35]
-            while choose(strong_primary, phase='primary', limit=ceiling * .85, file_cap=soft_file_cap):
+            moderate_primary = [i for i in primary_ids
+                                if max(scores[q, i] for q in range(len(queries))) >= .15]
+            want_tests = (primary == 'implementation'
+                          and bool(re.search(r'\b(?:unit\s+|regression\s+)?tests?\b|单测|回归测试|测试用例|怎么测试', intent, re.I))
+                          and not re.search(r'测试工作流|测试环境|测试数据', intent))
+            primary_ceiling = ceiling * (.85 if want_tests else .94)
+            while choose(strong_primary, phase='primary', limit=primary_ceiling, file_cap=soft_file_cap):
                 pass
-            # If budget still remains after diverse primary pass, allow additional chunks from top files.
-            while choose(strong_primary, phase='primary', limit=ceiling * .85):
-                pass
-            if primary == 'implementation' and re.search(r'\btests?\b|测试|回归', intent, re.I):
+            # Give unseen relevant implementation files a chance before already-selected files or prose docs eat the tail.
+            while True:
+                unseen = [i for i in moderate_primary if path_counts[self.units[i]['path']] == 0]
+                if not unseen or not choose(unseen, phase='primary', limit=primary_ceiling, file_cap=soft_file_cap):
+                    break
+            if want_tests:
                 tests = [i for i in candidates if self.roles[i] == 'test']
                 related = [i for i in tests if self.callees[i] & selected_set]
                 for q in facets:
                     choose(related or tests, q, 'support', ceiling)
+            # Exhaust remaining relevant primary-role candidates before unrequested tests/docs fill leftover space.
+            if primary == 'implementation' and not want_tests:
+                impl_candidates = [i for i in candidates if self.roles[i] == 'implementation']
+                while choose(impl_candidates, phase='fill', limit=ceiling):
+                    pass
             while choose(candidates, limit=ceiling):
                 pass
         context = self.render_selection(selected)

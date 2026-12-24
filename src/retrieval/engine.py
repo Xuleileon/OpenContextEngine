@@ -225,6 +225,7 @@ class Engine:
                 self.incoming[target].append(u['id'])
         self.costs = costs
         self._lower_paths = [u['path'].lower() for u in units]
+        self._path_segments = [set(re.findall(r'[a-z0-9]{4,}', u['path'].lower())) for u in units]
         self._lower_names = [(u.get('name') or '').lower() for u in units]
         self._lower_texts = [u['text'].lower() for u in units]
         if feature_cache is not None:
@@ -248,9 +249,11 @@ class Engine:
             ids, tf = np.asarray(matches).T
             idf = math.log(1 + (len(self.units) - len(ids) + .5) / (len(ids) + .5))
             scores[ids] += idf * tf * 2.2 / (tf + 1.2 * (.25 + .75 * self.lengths[ids] / self.average_length))
-        # Exact quoted string, file/API path, and compound identifier boost.
+        # Exact quoted string, file/API path, path-segment, and compound identifier boost.
         quoted, paths, identifiers = extract_literals(query)
-        if quoted or paths or identifiers:
+        seg_terms = [t for t in dict.fromkeys(re.findall(r'[a-z][a-z0-9]{4,}', query.lower()))
+                     if t not in {'where', 'which', 'their', 'there', 'about', 'after', 'before', 'should', 'would', 'could', 'using', 'being', 'these', 'those'}][:6]
+        if quoted or paths or identifiers or seg_terms:
             for uid in range(len(self.units)):
                 boost = 0.0
                 text_l = self._lower_texts[uid]
@@ -264,6 +267,11 @@ class Engine:
                         if lit in path_l:
                             boost += 4.0
                         elif lit in text_l:
+                            boost += 2.5
+                if seg_terms:
+                    segs = self._path_segments[uid]
+                    for seg in seg_terms:
+                        if seg in segs:
                             boost += 2.5
                 if identifiers:
                     name_l = self._lower_names[uid]

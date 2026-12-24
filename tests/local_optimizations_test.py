@@ -440,6 +440,19 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
         self.assertEqual(len(p_ps['facets']), 3)
         p_is = plan_query('岗位卡片草稿和审批修改记录（card-change）的流转逻辑在哪里')
         self.assertEqual(len(p_is['facets']), 2)
+        # Condition-stripped single clause still splits on 或者; 5+ topic mega-queries stay intact
+        p_five = plan_query('后端 Celery 异步队列、环境变量配置、数据库连接池、Docker 镜像以及 GitHub CI 测试工作流分别在哪里定义？')
+        self.assertEqual(len(p_five['facets']), 1)
+        p_cond = plan_query('接口请求遇到登录态过期或 401 时，哪些地方会检测失效、自动续期刷新或者拉起浏览器重新登录？')
+        self.assertEqual(len(p_cond['facets']), 3)
+        # Executable config/schema files count as implementation, while prose docs stay documentation
+        from evidence import source_role
+        self.assertEqual(source_role({'path': 'server/database/migrations/0008_rls.sql', 'language': 'text'}), 'implementation')
+        self.assertEqual(source_role({'path': 'server/capabilities/job-card-extract.json', 'language': 'text'}), 'implementation')
+        self.assertEqual(source_role({'path': '.github/workflows/test.yml', 'language': 'text'}), 'implementation')
+        self.assertEqual(source_role({'path': 'Dockerfile', 'language': 'text'}), 'implementation')
+        self.assertEqual(source_role({'path': 'package.json', 'language': 'text'}), 'documentation')
+        self.assertEqual(source_role({'path': 'docs/ARCHITECTURE.md', 'language': 'text'}), 'documentation')
 
         # 6. File-diversity backfill + per-file soft cap + scripts/ deprioritization
         giant_units = [
