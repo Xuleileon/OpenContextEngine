@@ -36,6 +36,15 @@ def requested_role(query):
     return 'implementation'
 
 
+def is_auxiliary_code(path):
+    lower = path.lower()
+    return bool(re.search(r'(^|/)(scripts|migrations|alembic|seeds)(/|$)|\.sql$', lower))
+
+
+def requested_auxiliary(query):
+    return bool(re.search(r'\b(scripts?|migrations?|alembic|sql|seed)\b|脚本|迁移|批处理|建表', query, re.I))
+
+
 def requested_languages(query):
     """Honor explicit language scope without guessing from repository names."""
     languages = set()
@@ -144,10 +153,13 @@ class EvidenceEngine(Engine):
                         'modelRequests': {'embedding': 0, 'rerank': 0},
                         'waves': [], 'selected': [], 'recall': []}
         declarations = bool(re.search(r'\b(interface|type alias|schema)\b|类型定义|接口类型', plan['intent'], re.I))
+        want_aux = requested_auxiliary(plan['intent'])
         def substance(uid):
-            if declarations and self.units[uid]['kind'] in {'type', 'interface', 'type-alias'}:
-                return 1.0
-            return self.substance(uid)
+            base = (1.0 if declarations and self.units[uid]['kind'] in {'type', 'interface', 'type-alias'}
+                    else self.substance(uid))
+            if not want_aux and self.roles[uid] == 'implementation' and is_auxiliary_code(self.units[uid]['path']):
+                return base * .55
+            return base
         intent = plan['intent']
         languages = requested_languages(intent)
         scoped = np.asarray([not languages or u.get('language') in languages for u in self.units])
@@ -167,13 +179,40 @@ class EvidenceEngine(Engine):
         for col, query in enumerate(queries):
             check()
             channels = []
-            for scores in (dense[:, col], self.lexical(query)):
+            for ch_idx, scores in enumerate((dense[:, col], self.lexical(query))):
                 if in_prefix is not None:
                     scores = np.where(in_prefix, scores, -np.inf)
                 order = np.argsort(-scores, kind='stable')
                 # Candidate depth is independent of the response token budget.
                 # Keep global recall and add a separate explicit-language lane.
                 ids = [int(uid) for uid in order[:40] if scores[uid] > 0]
+                # File-diversity backfill on dense channel: if giant files monopolize top-40
+                # (>3 chunks per file), backfill distinct unseen files without bloating rerank.
+                if ch_idx == 0:
+                    per_file_rec = defaultdict(int)
+                    overflow = 0
+                    for uid in ids:
+                        p = self.units[uid]['path']
+                        per_file_rec[p] += 1
+                        if per_file_rec[p] > 3:
+                            overflow += 1
+                    if overflow > 0:
+                        seen_ids = set(ids)
+                        seen_files = set(per_file_rec)
+                        diverse = []
+                        for uid in order:
+                            u = int(uid)
+                            if scores[u] <= 0:
+                                break
+                            p = self.units[u]['path']
+                            if u not in seen_ids and p not in seen_files:
+                                if primary != 'implementation' or self.roles[u] == 'implementation':
+                                    diverse.append(u)
+                                    seen_ids.add(u)
+                                    seen_files.add(p)
+                                    if len(diverse) >= min(8, overflow):
+                                        break
+                        ids = ids + diverse
                 # Prevent doc/skill markdown files from crowding out real implementation code.
                 if primary == 'implementation':
                     doc_count = sum(1 for uid in ids if self.roles[uid] == 'documentation')
@@ -277,15 +316,18 @@ class EvidenceEngine(Engine):
                     corroboration[q, target] = max(corroboration[q, target], strength)
         selected, selected_set, trace = [], set(), []
         spent = 0
-        path_counts, covered = defaultdict(int), np.zeros(len(queries))
+        path_counts, path_tokens, covered = defaultdict(int), defaultdict(int), np.zeros(len(queries))
         symbol_counts = defaultdict(int)
 
-        def choose(ids, q=None, phase='fill', limit=None):
+        def choose(ids, q=None, phase='fill', limit=None, file_cap=None):
             check()
             nonlocal spent
             choices = []
             for uid in ids:
                 if uid in selected_set:
+                    continue
+                unit_path = self.units[uid]['path']
+                if file_cap is not None and path_tokens[unit_path] >= file_cap:
                     continue
                 bundle = [uid]
                 if self.roles[uid] == primary == 'implementation':
@@ -297,7 +339,7 @@ class EvidenceEngine(Engine):
                     # Bound fan-out, cost and relevance so utility hubs cannot
                     # pull arbitrary dependencies into the answer.
                     local_calls = {i for i in self.callees[uid]
-                                   if self.units[i]['path'] == self.units[uid]['path']}
+                                   if self.units[i]['path'] == unit_path}
                     if len({self.units[i]['symbol'] for i in local_calls}) <= 8:
                         references.update(local_calls)
                     extras = [i for i in references if i in candidates and i not in selected_set and i != uid
@@ -316,7 +358,7 @@ class EvidenceEngine(Engine):
                     continue
                 values = [value(col, uid) + .3 * corroboration[col, uid] for col in range(len(queries))]
                 merit = values[q] if q is not None else max(v / (1 + covered[col]) for col, v in enumerate(values))
-                merit /= 1 + .1 * path_counts[self.units[uid]['path']] + .8 * symbol_counts[self.units[uid]['symbol']]
+                merit /= 1 + .35 * path_counts[unit_path] + .8 * symbol_counts[self.units[uid]['symbol']]
                 if merit > 0:
                     choices.append((merit, -uid, uid, bundle, cost, values))
             if not choices:
@@ -324,6 +366,8 @@ class EvidenceEngine(Engine):
             _, _, uid, bundle, cost, values = max(choices)
             selected.extend(bundle); selected_set.update(bundle); spent += cost
             covered[:] += values
+            for item_id in bundle:
+                path_tokens[self.units[item_id]['path']] += self.costs[item_id]
             path_counts[self.units[uid]['path']] += 1
             symbol_counts[self.units[uid]['symbol']] += 1
             trace.append({'id': uid, 'bundle': bundle, 'phase': phase, 'role': self.roles[uid], 'tokens': cost,
@@ -336,22 +380,26 @@ class EvidenceEngine(Engine):
         # completion do not depend on the output budget.
         for stage in range(8000, max(8000, budget) + 8000, 8000):
             ceiling = min(stage, budget)
+            soft_file_cap = min(2400, int(stage * .3))
             for _ in range(3):
                 for q in facets:
-                    choose(primary_ids, q, 'primary', ceiling * .82)
+                    choose(primary_ids, q, 'primary', ceiling * .82, file_cap=soft_file_cap)
             for _ in range(2):
                 companions = {i for uid in selected for i in self.callees[uid]
                               if i in candidates and self.roles[i] == primary and substance(i) >= .5}
-                choose(companions, phase='dependency', limit=ceiling * .82)
+                choose(companions, phase='dependency', limit=ceiling * .82, file_cap=soft_file_cap)
             continuations = {i for uid in selected for i in self.bundle(uid, budget) if i in candidates}
             while choose(continuations, phase='continuation', limit=ceiling * .85):
                 pass
             for q in facets:
-                choose(primary_ids, q, 'primary', ceiling * .85)
+                choose(primary_ids, q, 'primary', ceiling * .85, file_cap=soft_file_cap)
             # Fill remaining primary budget with high-relevance primary units before
             # falling back to mixed docs/tests, so skill/guide docs don't crowd out code.
             strong_primary = [i for i in primary_ids
                               if max(scores[q, i] for q in range(len(queries))) >= .35]
+            while choose(strong_primary, phase='primary', limit=ceiling * .85, file_cap=soft_file_cap):
+                pass
+            # If budget still remains after diverse primary pass, allow additional chunks from top files.
             while choose(strong_primary, phase='primary', limit=ceiling * .85):
                 pass
             if primary == 'implementation' and re.search(r'\btests?\b|测试|回归', intent, re.I):

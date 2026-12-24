@@ -432,6 +432,47 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
                 budget=400)
             self.assertIn('.agents/skills/', doc_ctx)
 
+        # 5. Chinese coordinated queries split into independent sub-topics
+        p_gy = plan_query('观远卡片查询、筛选条件组装和 CSV 合并导出的核心逻辑在哪里')
+        self.assertEqual(len(p_gy['facets']), 3)
+        self.assertTrue(any('CSV' in f['question'] for f in p_gy['facets']))
+        p_ps = plan_query('压力分布原始数据是怎么解析、分阶段（phases）并计算各项睡眠压力指标（metrics）的')
+        self.assertEqual(len(p_ps['facets']), 3)
+        p_is = plan_query('岗位卡片草稿和审批修改记录（card-change）的流转逻辑在哪里')
+        self.assertEqual(len(p_is['facets']), 2)
+
+        # 6. File-diversity backfill + per-file soft cap + scripts/ deprioritization
+        giant_units = [
+            {'id': i, 'path': 'shared/giant.ts', 'name': f'giantFn{i}', 'symbol': f'shared/giant.ts::giantFn{i}',
+             'language': 'typescript', 'kind': 'function', 'start': i * 10 + 1, 'end': i * 10 + 8, 'owner': None, 'edges': [], 'relations': [],
+             'text': f'export function giantFn{i}() {{\n' + '  const line = "payload_work";\n' * 8 + '  return line;\n}'}
+            for i in range(45)
+        ] + [
+            {'id': 45, 'path': 'scripts/batch_tmp.py', 'name': 'run_batch', 'symbol': 'scripts/batch_tmp.py::run_batch',
+             'language': 'python', 'kind': 'function', 'start': 1, 'end': 4, 'owner': None, 'edges': [], 'relations': [],
+             'text': 'def run_batch():\n    x = 1\n    return x'},
+            {'id': 46, 'path': 'server/core_store.ts', 'name': 'saveCore', 'symbol': 'server/core_store.ts::saveCore',
+             'language': 'typescript', 'kind': 'function', 'start': 1, 'end': 4, 'owner': None, 'edges': [], 'relations': [],
+             'text': 'export function saveCore() {\n  const ok = true;\n  return ok;\n}'},
+        ]
+        gvecs = np.ones((len(giant_units), 4), dtype=np.float32)
+        gvecs[:45] *= 1.15  # Giant file dominates raw top-40 dense recall
+        g_eng = EvidenceEngine(giant_units, gvecs, 'http://embed',
+                               {'baseUrl': 'http://rank', 'model': 't', 'apiKey': 'k', 'api': 'rerank-batch'})
+        def equal_rerank(url, body, *args):
+            if 'input' in body:
+                return {'data': [{'index': i, 'embedding': [1., 0., 0., 0.]} for i in range(len(body['input']))]}
+            return {'results': [{'index': i, 'query_index': q, 'document_index': d, 'relevance_score': 0.92}
+                                for i, (q, d) in enumerate(body['pairs'])]}
+        with patch('evidence.post', side_effect=equal_rerank):
+            g_ctx, g_dbg = g_eng.search(
+                {'intent': '核心存储逻辑在哪里', 'facets': [{'question': '核心存储逻辑在哪里', 'terms': []}]},
+                budget=3200)
+            self.assertIn('Path: server/core_store.ts', g_ctx)
+            core_pos = next(idx for idx, r in enumerate(g_dbg['selected']) if giant_units[r['id']]['path'] == 'server/core_store.ts')
+            script_pos = next((idx for idx, r in enumerate(g_dbg['selected']) if giant_units[r['id']]['path'] == 'scripts/batch_tmp.py'), 999)
+            self.assertLess(core_pos, script_pos)
+
 
 if __name__ == '__main__':
     unittest.main()
