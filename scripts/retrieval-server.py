@@ -68,6 +68,7 @@ def serve(config):
     query_cache_size = config.get('queryCacheSize', 64)
     if type(query_cache_size) is not int or not 0 <= query_cache_size <= 512:
         raise ValueError('Query cache size must be an integer from 0 to 512')
+    query_planner = config.get('queryPlanner')
     query_slots = threading.BoundedSemaphore(query_concurrency)
     slots = threading.BoundedSemaphore(max(16, query_concurrency * 4))
     cache_lock = threading.Lock()
@@ -238,7 +239,7 @@ def serve(config):
                     kwargs = {'budget': budget}
                     if path_prefix:
                         kwargs['path_prefix'] = path_prefix
-                    raw,debug = engine.search(plan_query(query), **kwargs)
+                    raw,debug = engine.search(plan_query(query, llm_config=query_planner), **kwargs)
                 check()
                 if live:
                     live.verify(generation)

@@ -77,6 +77,17 @@ def requested_languages(query):
     return languages
 
 
+def requested_backend_only(query):
+    """Detect explicit backend-only requests without affecting full-stack queries."""
+    has_backend = bool(re.search(r'\bbackend\b|后端', query, re.I))
+    has_frontend = bool(re.search(r'\b(?:frontend|front-end|react|ui)\b|前端|前后端|页面', query, re.I))
+    return has_backend and not has_frontend
+
+
+def is_frontend_path(path):
+    return bool(re.search(r'(^|/)(client|web|frontend)/', path.lower()))
+
+
 def normalize_path_prefix(path_prefix):
     if not path_prefix:
         return ''
@@ -169,23 +180,30 @@ class EvidenceEngine(Engine):
                         'waves': [], 'selected': [], 'recall': []}
         declarations = bool(re.search(r'\b(interface|type alias|schema)\b|类型定义|接口类型', plan['intent'], re.I))
         want_aux = requested_auxiliary(plan['intent'])
+        backend_only = requested_backend_only(plan['intent'])
         def substance(uid):
             base = (1.0 if declarations and self.units[uid]['kind'] in {'type', 'interface', 'type-alias'}
                     else self.substance(uid))
-            if not want_aux and self.roles[uid] == 'implementation':
+            if self.roles[uid] == 'implementation':
                 path = self.units[uid]['path']
-                if is_demo_scaffold(path):
-                    return base * .45
-                if is_auxiliary_code(path):
-                    return base * .55
+                if backend_only and is_frontend_path(path):
+                    base *= .5
+                if not want_aux:
+                    if is_demo_scaffold(path):
+                        return base * .45
+                    if is_auxiliary_code(path):
+                        return base * .55
             return base
         intent = plan['intent']
+        code_terms = [t for t in plan.get('codeTerms', []) if isinstance(t, str) and t.strip()]
         languages = requested_languages(intent)
         scoped = np.asarray([not languages or u.get('language') in languages for u in self.units])
         facets = list(dict.fromkeys(f['question'] for f in plan['facets'] if f['question'] != intent))[:4]
         queries = [intent] + [facet + '\nContext for this part of the request: ' + intent for facet in facets]
+        embed_inputs = ['Instruct: Retrieve source code implementing the requested behavior.\nQuery: ' + q
+                        for q in queries]
         result = post(self.embed_url + '/embeddings', {'model': self.embedding_model,
-            'input': ['Instruct: Retrieve source code implementing the requested behavior.\nQuery: ' + q for q in queries]}, self.embedding_key)
+            'input': embed_inputs}, self.embedding_key)
         rows = sorted(result['data'], key=lambda row: row['index'])
         if [row['index'] for row in rows] != list(range(len(queries))):
             raise ValueError('Invalid query embedding indices')
@@ -198,7 +216,8 @@ class EvidenceEngine(Engine):
         for col, query in enumerate(queries):
             check()
             channels = []
-            for ch_idx, scores in enumerate((dense[:, col], self.lexical(query))):
+            lex_query = (query + ' ' + ' '.join(code_terms)) if col == 0 and code_terms else query
+            for ch_idx, scores in enumerate((dense[:, col], self.lexical(lex_query))):
                 if in_prefix is not None:
                     scores = np.where(in_prefix, scores, -np.inf)
                 order = np.argsort(-scores, kind='stable')
@@ -287,9 +306,10 @@ class EvidenceEngine(Engine):
                     confidence = max(scores[q, uid] for q in range(len(queries)))
                     support[neighbor] = max(support[neighbor], confidence / max(1, len(neighbors)))
         expanded = sorted(support, key=lambda uid: (-support[uid], uid))[:80]
-        # Lossless wave merge: Wave-1 symbol completions do not depend on Wave-2 scores,
-        # so scoring them alongside graph expansion yields the exact same scored set in fewer waves.
-        wave1_completions = {i for uid in candidates for i in self.bundle(uid, budget)
+        # Lossless wave merge: only complete Wave-1 units that have non-trivial relevance
+        # (value() already returns 0 below 0.1), avoiding wasted Wave-2 reranks on dead chunks.
+        live_wave1 = [uid for uid in candidates if max(scores[q, uid] for q in range(len(queries))) >= .05]
+        wave1_completions = {i for uid in live_wave1 for i in self.bundle(uid, budget)
                              if in_prefix is None or in_prefix[i]} - candidates
         wave2 = sorted(set(expanded) | wave1_completions)
         candidates.update(wave2)

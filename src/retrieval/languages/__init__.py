@@ -2,9 +2,11 @@
 from collections import defaultdict
 from copy import deepcopy
 from cancellation import check
+import fnmatch
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 import sys
 
 from . import python, typescript, text, go
@@ -157,6 +159,9 @@ def source_units(root, files, max_lines=65, language_options=None, report=None, 
         for relation in unit['relations']:
             relation['target'] = remap[(identities[id(unit)][0], relation['target'])]
         unit['edges'] = sorted({relation['target'] for relation in unit['relations']})
+    # Cross-file explicit path / glob reference links (e.g. "server/capabilities/*.json"):
+    # connects code & comments to referenced configs/schemas across language boundaries.
+    _link_explicit_path_references(units)
     if cache is not None:
         cache.clear()
         cache.update(pending_cache)
@@ -170,3 +175,57 @@ def source_units(root, files, max_lines=65, language_options=None, report=None, 
                                         | {item['path'] for item in diagnostics}),
                       degradedFiles=len(diagnostics), parseDiagnostics=diagnostics)
     return units
+
+
+_EXPLICIT_PATH_REF = re.compile(
+    r'(?<![A-Za-z0-9_./-])(?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.*-]+\.[A-Za-z0-9]{1,8}(?![A-Za-z0-9_./-])'
+)
+
+
+def _link_explicit_path_references(units):
+    first_uid = {}
+    for unit in units:
+        first_uid.setdefault(unit['path'], unit['id'])
+    if len(first_uid) <= 1:
+        return
+    all_paths = sorted(first_uid)
+    # Build unambiguous suffix lookup for repo-relative subpaths like "capabilities/card-draft.json".
+    suffix_map = defaultdict(list)
+    for path in all_paths:
+        parts = path.split('/')
+        for i in range(1, len(parts) - 1):
+            suffix_map['/'.join(parts[i:])].append(path)
+    for unit in units:
+        check()
+        refs = _EXPLICIT_PATH_REF.findall(unit['text'])
+        if not refs:
+            continue
+        existing = set(unit['edges'])
+        added = []
+        for raw in dict.fromkeys(refs):
+            ref = raw
+            while ref.startswith('./'):
+                ref = ref[2:]
+            if not ref or ref.startswith(('http/', 'https/')) or '..' in ref.split('/'):
+                continue
+            matched = []
+            if '*' in ref:
+                matched = [p for p in all_paths if fnmatch.fnmatchcase(p, ref) or fnmatch.fnmatchcase(p, '*/' + ref)]
+                if len(matched) > 8:
+                    continue
+            elif ref in first_uid:
+                matched = [ref]
+            elif len(suffix_map.get(ref, ())) == 1:
+                matched = suffix_map[ref]
+            for path in matched:
+                if path == unit['path']:
+                    continue
+                target = first_uid[path]
+                if target not in existing and target != unit['id']:
+                    existing.add(target)
+                    added.append(target)
+        if added:
+            for target in added:
+                unit['relations'].append({'target': target, 'kind': 'references_value',
+                                          'confidence': 0.7, 'resolution': 'explicit-path-reference'})
+            unit['edges'] = sorted(existing)

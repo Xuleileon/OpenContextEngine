@@ -454,6 +454,42 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
         self.assertEqual(source_role({'path': 'package.json', 'language': 'text'}), 'documentation')
         self.assertEqual(source_role({'path': 'docs/ARCHITECTURE.md', 'language': 'text'}), 'documentation')
 
+        # 7. Pillar 2 (LLM planner with cache, ASCII code_terms filter & fallback) + Pillar 3 (explicit path/glob links & backend scope)
+        calls = {'n': 0}
+        def fake_llm(url, body, key, timeout=5):
+            calls['n'] += 1
+            return {'choices': [{'message': {'content': '{"facets":["Celery 队列","数据库连接池","GitHub CI"],"code_terms":["celery_app","session",".github/workflows","数据库连接池"]}'}}]}
+        llm_cfg = {'baseUrl': 'http://planner.local/v1', 'apiKey': 'k', 'model': 'fast-test', 'timeoutMs': 1000}
+        p1 = plan_query('Celery、数据库连接池和 CI 在哪', llm_config=llm_cfg, post_fn=fake_llm)
+        p2 = plan_query('Celery、数据库连接池和 CI 在哪', llm_config=llm_cfg, post_fn=fake_llm)
+        self.assertEqual(calls['n'], 1, 'LLM planner should cache repeated queries')
+        self.assertEqual(p1['planner'], 'llm')
+        self.assertEqual(len(p1['facets']), 3)
+        self.assertIn('.github/workflows', p1['codeTerms'])
+        self.assertNotIn('数据库连接池', p1['codeTerms'])
+        # Fallback cleanly if LLM planner fails
+        p_err = plan_query('普通查询 fallback 测试', llm_config=llm_cfg, post_fn=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('boom')))
+        self.assertEqual(p_err['intent'], '普通查询 fallback 测试')
+        self.assertEqual(p_err['codeTerms'], [])
+
+        # Pillar 3: explicit path/glob references (including dot-prefixed paths) + backend-only scope
+        from languages import _link_explicit_path_references
+        from evidence import requested_backend_only, is_frontend_path
+        link_units = [
+            {'id': 0, 'path': 'server/ports.ts', 'text': '// config in server/capabilities/*.json and .github/workflows/test.yml\nexport const x = 1;', 'relations': [], 'edges': []},
+            {'id': 1, 'path': 'server/capabilities/card-draft.json', 'text': '{"id":"card-draft"}', 'relations': [], 'edges': []},
+            {'id': 2, 'path': 'server/capabilities/job-extract.json', 'text': '{"id":"job-extract"}', 'relations': [], 'edges': []},
+            {'id': 3, 'path': '.github/workflows/test.yml', 'text': 'name: test', 'relations': [], 'edges': []},
+            {'id': 4, 'path': 'server/other.ts', 'text': 'export const y = 2;', 'relations': [], 'edges': []},
+        ]
+        _link_explicit_path_references(link_units)
+        self.assertEqual(link_units[0]['edges'], [1, 2, 3])
+        self.assertTrue(all(r['resolution'] == 'explicit-path-reference' for r in link_units[0]['relations']))
+        self.assertTrue(requested_backend_only('后端 Celery 队列和数据库连接池在哪'))
+        self.assertFalse(requested_backend_only('前后端完整链路在哪里'))
+        self.assertTrue(is_frontend_path('client/src/pages/Home.tsx'))
+        self.assertFalse(is_frontend_path('server/api/home.ts'))
+
         # 6. File-diversity backfill + per-file soft cap + scripts/ deprioritization
         giant_units = [
             {'id': i, 'path': 'shared/giant.ts', 'name': f'giantFn{i}', 'symbol': f'shared/giant.ts::giantFn{i}',

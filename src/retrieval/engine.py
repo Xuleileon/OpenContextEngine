@@ -35,7 +35,7 @@ _HTTP_POOL_LOCK = threading.Lock()
 _POOL_MAX_IDLE = 16
 _POOL_IDLE_TTL = 45.0
 _RETRYABLE_STATUS = {429, 502, 503, 504}
-_MAX_ATTEMPTS = 3
+_MAX_ATTEMPTS = 5
 
 
 def terms(text):
@@ -149,7 +149,8 @@ def post(url, payload, key='local-only', timeout=120):
                 reason = response.reason
                 resp_headers = response.headers
                 if status in _RETRYABLE_STATUS and attempt + 1 < _MAX_ATTEMPTS and not interrupted[0]:
-                    fallback = 0.5 * (2 ** attempt) + random.uniform(0, 0.25)
+                    base_delay = 1.0 if status == 429 else 0.5
+                    fallback = min(8.0, base_delay * (2 ** attempt)) + random.uniform(0, 0.3)
                     delay = _parse_retry_after(resp_headers, fallback)
                     left = (scope.deadline - time.monotonic()) if scope else timeout
                     if left > delay + 0.5:
@@ -162,11 +163,11 @@ def post(url, payload, key='local-only', timeout=120):
             check()
             keep = not interrupted[0] and not response.will_close
             return result
-        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError, ssl.SSLEOFError):
             check()
             if interrupted[0] or attempt + 1 >= _MAX_ATTEMPTS:
                 raise
-            # A pooled keep-alive socket can be closed by the remote edge; reconnect immediately.
+            # A pooled keep-alive socket or TLS handshake can be dropped by the remote edge; reconnect.
             if not reused:
                 delay = 0.3 * (2 ** attempt) + random.uniform(0, 0.15)
                 left = (scope.deadline - time.monotonic()) if scope else timeout

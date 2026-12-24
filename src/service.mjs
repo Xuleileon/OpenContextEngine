@@ -55,6 +55,12 @@ export function serviceConfig({root, state, port = 0, managedWorkspace = !state}
     queryCacheSize: Number(env.OCE_QUERY_CACHE_SIZE ?? 64),
     ...(env.OCE_SNAPSHOT_CACHE_SECONDS !== undefined ? {snapshotCacheSeconds: Number(env.OCE_SNAPSHOT_CACHE_SECONDS)} : {}),
     maxResidentMatrixBytes: Number(env.OCE_MAX_RESIDENT_MATRIX_BYTES || 536870912),
+    ...(env.OCE_QUERY_PLANNER_MODEL ? {queryPlanner: {
+      baseUrl: env.OCE_QUERY_PLANNER_URL || embedding.requestBaseUrl,
+      apiKey: env.OCE_QUERY_PLANNER_API_KEY || env.EMBEDDING_API_KEY,
+      model: env.OCE_QUERY_PLANNER_MODEL,
+      timeoutMs: Number(env.OCE_QUERY_PLANNER_TIMEOUT_MS || 6000),
+    }} : {}),
     resourceDirectory: env.OCE_RESOURCE_DIRECTORY || (state ? resolve(dirname(resolve(state)), '.resources') : resolve(homedir(), '.cache/opencontextengine/resources')),
     scanIdleSeconds: Number(env.OCE_SCAN_IDLE_SECONDS || 60),
     debounceSeconds: Number(env.OCE_DEBOUNCE_SECONDS || .3)},
