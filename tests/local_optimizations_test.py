@@ -208,7 +208,7 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
         current_id = {'id': 'gen-1'}
 
         class FakeEngine:
-            def search(self, plan, budget=8000):
+            def search(self, plan, budget=8000, path_prefix=None):
                 with call_lock:
                     search_calls['n'] += 1
                 barrier.wait(timeout=5)
@@ -321,6 +321,80 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertFalse(fresh['queryCache'])
                 self.assertEqual(search_calls['n'], 5)
+
+    def test_v2_literal_boost_path_prefix_dense_cache_and_updating_fallback(self):
+        import tempfile
+        from contextlib import closing
+        from evidence import EvidenceEngine
+        from storage import VectorStore
+        from live import LiveIndex
+
+        # 1. Exact literal/path/identifier boost + path_prefix filtering
+        units = [
+            {'id': 0, 'path': 'server/api/checks.ts', 'name': 'fetchSyCheckRow', 'symbol': 'server/api/checks.ts::fetchSyCheckRow',
+             'language': 'typescript', 'kind': 'function', 'start': 1, 'end': 3, 'owner': None, 'edges': [], 'relations': [],
+             'text': 'export function fetchSyCheckRow() {\n  return "/api/sy/checks";\n}'},
+            {'id': 1, 'path': 'client/pages/Checks.tsx', 'name': 'ChecksPage', 'symbol': 'client/pages/Checks.tsx::ChecksPage',
+             'language': 'typescript', 'kind': 'function', 'start': 1, 'end': 3, 'owner': None, 'edges': [], 'relations': [],
+             'text': 'export function ChecksPage() {\n  return "暂时没处理成功";\n}'},
+        ]
+        eng = EvidenceEngine(units, np.ones((2, 4), dtype=np.float32), 'http://embed',
+                             {'baseUrl': 'http://rank', 'model': 't', 'apiKey': 'k', 'api': 'rerank-batch'})
+        lit_scores = eng.lexical('为什么会弹出"暂时没处理成功"')
+        self.assertGreater(lit_scores[1], lit_scores[0] + 5.0)
+        route_scores = eng.lexical('接口 /api/sy/checks 的 SyCheckRow 逻辑')
+        self.assertGreater(route_scores[0], route_scores[1] + 5.0)
+
+        def fake_model(url, body, *args):
+            if 'input' in body:
+                return {'data': [{'index': i, 'embedding': [1., 0., 0., 0.]} for i in range(len(body['input']))]}
+            return {'results': [{'index': i, 'query_index': q, 'document_index': d, 'relevance_score': 0.9}
+                                for i, (q, d) in enumerate(body['pairs'])]}
+
+        with patch('evidence.post', side_effect=fake_model):
+            ctx_server, _ = eng.search({'intent': 'find checks', 'facets': [{'question': 'find checks', 'terms': []}]},
+                                       budget=1000, path_prefix='server/')
+            self.assertIn('Path: server/api/checks.ts', ctx_server)
+            self.assertNotIn('client/pages/Checks.tsx', ctx_server)
+            with self.assertRaises(ValueError):
+                eng.search({'intent': 'find', 'facets': []}, path_prefix='../outside')
+
+        # 2. VectorMatrix in-memory dense cache produces identical results without reloading shards
+        with tempfile.TemporaryDirectory() as tmp:
+            store = VectorStore(Path(tmp), 4, 1024 * 1024)
+            with closing(store.open()) as db:
+                refs = store.put(db, ['a', 'b'], np.array([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=np.float32))
+            mat = store.matrix([refs['a'], refs['b']], max_resident_bytes=1024 * 1024)
+            q = np.array([[1], [0], [1], [0]], dtype=np.float32)
+            first = mat @ q
+            with patch('storage.np.load', side_effect=AssertionError('Should use cached dense matrix')):
+                second = mat @ q
+            np.testing.assert_array_equal(first, second)
+            np.testing.assert_array_equal(first, [[4], [12]])
+
+        # 3. LiveIndex lexical fallback while indexing + snapshot TTL reuse
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / 'repo'
+            repo.mkdir()
+            (repo / 'server').mkdir()
+            (repo / 'server' / 'handler.ts').write_text('export function handle() {\n  return "暂时没处理成功";\n}\n', encoding='utf-8')
+            (repo / 'client.ts').write_text('export const ok = 1;\n', encoding='utf-8')
+            mgr = LiveIndex({
+                'root': str(repo), 'state': str(base / 'state'),
+                'embeddingIdentity': 'https://model.example/v1', 'embeddingUrl': 'http://test/v1',
+                'embeddingKey': 'k', 'reranker': {}, 'strictFreshness': False, 'snapshotCacheSeconds': 5.0,
+            })
+            try:
+                raw, dbg = mgr.lexical_fallback('哪里返回 "暂时没处理成功"', budget=1000, path_prefix='server')
+                self.assertIn('Path: server/handler.ts', raw)
+                self.assertIn('暂时没处理成功', raw)
+                self.assertNotIn('client.ts', raw)
+                self.assertGreater(dbg['tokens'], 0)
+                with patch('live.discover_snapshot', side_effect=AssertionError('Snapshot TTL should reuse scan')):
+                    _ = mgr.scan(fresh=True)
+            finally:
+                mgr.close()
 
 
 if __name__ == '__main__':

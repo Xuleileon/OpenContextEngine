@@ -17,7 +17,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src' / 'retrieval'))
-from evidence import EvidenceEngine, VERSION
+from evidence import EvidenceEngine, VERSION, normalize_path_prefix
 from planning import plan_query
 from live import LiveIndex, IndexUnavailable
 from writer_lock import WriterBusy
@@ -68,16 +68,17 @@ def serve(config):
     query_cache_size = config.get('queryCacheSize', 64)
     if type(query_cache_size) is not int or not 0 <= query_cache_size <= 512:
         raise ValueError('Query cache size must be an integer from 0 to 512')
+    fallback_on_updating = bool(config.get('fallbackOnUpdating', False))
     query_slots = threading.BoundedSemaphore(query_concurrency)
     slots = threading.BoundedSemaphore(max(16, query_concurrency * 4))
     cache_lock = threading.Lock()
     query_cache = OrderedDict()
     cache_identity = [None]
 
-    def cache_get(identity, query, budget):
+    def cache_get(identity, query, budget, path_prefix=''):
         if query_cache_size <= 0:
             return None
-        key = (identity, query, budget)
+        key = (identity, query, budget, path_prefix)
         with cache_lock:
             if cache_identity[0] != identity:
                 return None
@@ -86,10 +87,10 @@ def serve(config):
                 query_cache.move_to_end(key)
             return hit
 
-    def cache_put(identity, query, budget, raw, debug):
+    def cache_put(identity, query, budget, path_prefix, raw, debug):
         if query_cache_size <= 0:
             return
-        key = (identity, query, budget)
+        key = (identity, query, budget, path_prefix)
         with cache_lock:
             if cache_identity[0] != identity:
                 query_cache.clear()
@@ -162,11 +163,17 @@ def serve(config):
                 if not 1<=length<=32768:
                     raise ValueError('Invalid body size')
                 body = json.loads(self.rfile.read(length))
-                if not isinstance(body,dict) or set(body)-{'query','budget','trace','freshnessWaitMs','requestTimeoutMs'}:
+                if not isinstance(body,dict) or set(body)-{'query','budget','trace','freshnessWaitMs','requestTimeoutMs','pathPrefix'}:
                     raise ValueError('Unknown fields')
                 query,budget = body.get('query'),body.get('budget',8000)
                 wait_ms = body.get('freshnessWaitMs', 30000)
                 request_ms = body.get('requestTimeoutMs', 180000)
+                raw_prefix = body.get('pathPrefix', '')
+                if raw_prefix is None:
+                    raw_prefix = ''
+                if not isinstance(raw_prefix, str) or len(raw_prefix) > 512:
+                    raise ValueError('Invalid path prefix')
+                path_prefix = normalize_path_prefix(raw_prefix)
                 if type(request_ms) is not int or not 1 <= request_ms <= 180000:
                     raise ValueError('Invalid request deadline')
                 if type(wait_ms) is not int or not 0 <= wait_ms <= 120000:
@@ -194,7 +201,7 @@ def serve(config):
                 generation = live.current(wait_ms/1000) if live else None
                 engine = generation.engine if live else retrieval
                 use_cache = bool(live and engine is not None and not body.get('trace') and query_cache_size > 0)
-                cached = cache_get(generation.identity, query, budget) if use_cache else None
+                cached = cache_get(generation.identity, query, budget, path_prefix) if use_cache else None
                 if cached is not None:
                     raw, debug = cached
                     check()
@@ -214,7 +221,7 @@ def serve(config):
                         return self.reply(429, {'error': f'Retrieval queue wait exceeded {queue_wait_seconds:g} seconds; retry later'})
                 check()
                 queued = round((time.monotonic()-queue_start)*1000)
-                cached = cache_get(generation.identity, query, budget) if use_cache else None
+                cached = cache_get(generation.identity, query, budget, path_prefix) if use_cache else None
                 if cached is not None:
                     raw, debug = cached
                     check()
@@ -229,12 +236,15 @@ def serve(config):
                 if engine is None:
                     raw,debug = '', {'tokens':0,'elapsedMs':0}
                 else:
-                    raw,debug = engine.search(plan_query(query),budget=budget)
+                    kwargs = {'budget': budget}
+                    if path_prefix:
+                        kwargs['path_prefix'] = path_prefix
+                    raw,debug = engine.search(plan_query(query), **kwargs)
                 check()
                 if live:
                     live.verify(generation)
                 if use_cache:
-                    cache_put(generation.identity, query, budget, raw, debug)
+                    cache_put(generation.identity, query, budget, path_prefix, raw, debug)
                 response = {'context':raw,'tokens':debug['tokens'],'engine':VERSION,
                     'retrievalMs':debug['elapsedMs'],'queueMs':queued,
                     'serverElapsedMs':round((time.monotonic()-start)*1000),'queryCache':False,
@@ -253,6 +263,21 @@ def serve(config):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except IndexUnavailable as error:
+                if live and fallback_on_updating and error.code == 'INDEX_UPDATING' and wait_ms > 0:
+                    try:
+                        raw, debug = live.lexical_fallback(query, budget=budget, path_prefix=path_prefix or None)
+                        st = live.status()
+                        return self.reply(200, {
+                            'context': raw, 'tokens': debug['tokens'], 'engine': VERSION,
+                            'retrievalMs': debug['elapsedMs'], 'queueMs': 0,
+                            'serverElapsedMs': round((time.monotonic()-start)*1000),
+                            'queryCache': False, 'fallback': True,
+                            'index': {'mode': 'live', 'status': st.get('status', 'updating'),
+                                      'freshness': 'lexical-fallback-while-indexing',
+                                      'progress': st.get('progress'), 'degradedFiles': 0},
+                        })
+                    except Exception:
+                        pass
                 self.reply(503,{'error':str(error),'code':error.code,
                                'retryable':error.code == 'INDEX_UPDATING','index':live.status()})
             except Exception as error:

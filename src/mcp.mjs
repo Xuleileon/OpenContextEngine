@@ -47,22 +47,29 @@ export function createMcpServer(config, {resolveConfig, automatic = false} = {})
       + 'Uses saved working-tree content, including uncommitted changes; rejects stale results when synchronization fails.',
     inputSchema:{directory_path:directoryPath,query:z.string().trim().min(1).max(8192),budget:z.number().int().min(256).max(8000).default(8000),
       freshnessWaitMs:z.number().int().min(0).max(120000).default(30000)
-        .describe('Initial synchronization wait. Pending updates are retried once for up to 10 additional seconds; 0 disables waiting and retry.')},
+        .describe('Initial synchronization wait. Pending updates are retried once for up to 10 additional seconds; 0 disables waiting and retry.'),
+      path_prefix:z.string().trim().max(512).optional()
+        .describe('Optional relative directory or file prefix to restrict search scope (e.g. "server/" or "client/src/").')},
     annotations,
-  }, async ({directory_path,query,budget,freshnessWaitMs}, extra) => {
+  }, async ({directory_path,query,budget,freshnessWaitMs,path_prefix}, extra) => {
     try {
       const selected = await selectConfig(directory_path);
       let result;
       try {
-        result = await search(query,{budget,freshnessWaitMs,config:selected,signal:extra.signal});
+        result = await search(query,{budget,freshnessWaitMs,pathPrefix:path_prefix,config:selected,signal:extra.signal});
       } catch (error) {
         extra.signal.throwIfAborted();
         if (error.code !== 'INDEX_UPDATING' || freshnessWaitMs === 0) throw error;
-        result = await search(query,{budget,freshnessWaitMs:Math.min(freshnessWaitMs,10000),config:selected,signal:extra.signal});
+        result = await search(query,{budget,freshnessWaitMs:Math.min(freshnessWaitMs,10000),pathPrefix:path_prefix,config:selected,signal:extra.signal});
       }
       if (result.index?.mode !== 'live') throw new Error('This service uses a frozen index; connect to a service started with --root');
-      const warning = result.index.degradedFiles
+      let warning = result.index.degradedFiles
         ? `Note: ${result.index.degradedFiles} file(s) indexed as plain text after syntax errors; inspect index_status for paths and locations.\n\n` : '';
+      if (result.fallback) {
+        const p = result.index.progress;
+        const detail = p?.stage === 'embedding' ? ` (${p.completedDocuments}/${p.totalDocuments} embedded)` : '';
+        warning += `Note: Vector index is still building${detail}. Showing fast local keyword/path matches below; retry search_code once ready for full semantic + call-graph results.\n\n`;
+      }
       return {content:[{type:'text',text:warning + (result.context || 'No matching source context.')}],structuredContent:result};
     } catch (error) {
       if (error.code === 'INDEX_UPDATING') return updatingResult(error);

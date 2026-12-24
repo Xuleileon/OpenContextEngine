@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import weakref
 import numpy as np
@@ -22,10 +23,13 @@ def shard_path(directory, name):
 
 
 class VectorMatrix:
-    def __init__(self, directory, references, dimensions):
+    def __init__(self, directory, references, dimensions, *, max_resident_bytes=512*1024*1024):
         self.directory = directory
         self.references = references
         self.shape = (len(references), dimensions)
+        self.max_resident_bytes = max_resident_bytes
+        self._dense = None
+        self._dense_lock = threading.Lock()
         groups = defaultdict(list)
         for index, (name, row) in enumerate(references):
             shard_path(directory, name)
@@ -44,7 +48,25 @@ class VectorMatrix:
             finally:
                 values._mmap.close()
 
+    def _load_dense(self):
+        with self._dense_lock:
+            if self._dense is not None:
+                return self._dense
+            dense = np.empty(self.shape, dtype=np.float32)
+            for name, rows in self.groups.items():
+                check()
+                values = np.load(shard_path(self.directory, name), mmap_mode='r', allow_pickle=False)
+                try:
+                    dense[rows[:,0]] = values[rows[:,1]]
+                finally:
+                    values._mmap.close()
+            self._dense = dense
+            return dense
+
     def __matmul__(self, query):
+        matrix_bytes = self.shape[0] * self.shape[1] * 4
+        if self.shape[0] > 0 and matrix_bytes <= self.max_resident_bytes:
+            return self._load_dense() @ query
         result = np.empty((self.shape[0], *query.shape[1:]), dtype=np.float32)
         for name, rows in self.groups.items():
             check()
@@ -133,8 +155,8 @@ class VectorStore:
         db.commit()
         return result
 
-    def matrix(self, references):
-        result = VectorMatrix(self.directory,references,self.dimensions)
+    def matrix(self, references, *, max_resident_bytes=512*1024*1024):
+        result = VectorMatrix(self.directory,references,self.dimensions,max_resident_bytes=max_resident_bytes)
         self.pins.add(result)
         return result
 

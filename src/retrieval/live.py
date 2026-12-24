@@ -16,14 +16,14 @@ import uuid
 
 import numpy as np
 
-from engine import document, post
+from engine import document, post, terms, extract_literals
 from cancellation import check, submit, RequestScope, Cancelled
 from resources import acquire_slot, build_slot
 from storage import VectorStore, UnitStore
 from shared_index import SharedVectorStore
-from languages import adapter_manifest, source_units
-from languages.files import discover_snapshot
-from evidence import EvidenceEngine
+from languages import adapter_manifest, language_for, source_units
+from languages.files import discover_snapshot, read_text
+from evidence import EvidenceEngine, normalize_path_prefix
 from writer_lock import acquire_writer_lock
 from workspace_gc import WorkspaceGC, register_workspace
 
@@ -102,8 +102,17 @@ class LiveIndex:
         self.scan_cache = {}
         self.source_cache = {}
         self.feature_cache = {}
+        self.manifest_cache = {}
         self.last_full_scan = 0
+        self.last_snapshot = None
+        self.last_snapshot_at = 0.0
         self.strict_freshness = config.get('strictFreshness', sys.platform == 'win32')
+        default_ttl = 0.0 if self.strict_freshness else 1.5
+        self.snapshot_ttl = float(config.get('snapshotCacheSeconds', default_ttl))
+        if not 0.0 <= self.snapshot_ttl <= 30.0:
+            raise ValueError('Invalid snapshot cache interval')
+        self.max_resident_matrix_bytes = int(config.get('maxResidentMatrixBytes', 512*1024*1024))
+        self.full_scan_interval = 60.0 if self.strict_freshness else 600.0
         self.limits = {'files': config.get('maxFiles', 50000), 'bytes': config.get('maxSourceBytes', 256*1024*1024)}
         self.exclude = config.get('exclude', [])
         if not isinstance(self.exclude, list) or any(not isinstance(p, str) for p in self.exclude):
@@ -147,12 +156,19 @@ class LiveIndex:
 
     def scan_details(self, *, fresh=False):
         with self.scan_lock:
-            full = (fresh and self.strict_freshness) or time.monotonic()-self.last_full_scan >= 60
+            now = time.monotonic()
+            if (not self.strict_freshness and self.snapshot_ttl > 0
+                    and self.last_snapshot is not None and now - self.last_snapshot_at < self.snapshot_ttl):
+                return self.last_snapshot
+            full = (fresh and self.strict_freshness) or now - self.last_full_scan >= self.full_scan_interval
             if full:
                 self.scan_cache.clear()
             snapshot = discover_snapshot(self.root, cache=self.scan_cache, limits=self.limits, exclude=self.exclude)
+            done_at = time.monotonic()
             if full:
-                self.last_full_scan = time.monotonic()
+                self.last_full_scan = done_at
+            self.last_snapshot = snapshot
+            self.last_snapshot_at = done_at
         return snapshot
 
     def scan(self, *, fresh=False):
@@ -163,10 +179,82 @@ class LiveIndex:
         return snapshot
 
     def identity(self, snapshot):
+        languages = tuple(sorted({language_for(f['path']) for f in snapshot['files']}))
+        manifest = self.manifest_cache.get(languages)
+        if manifest is None:
+            manifest = adapter_manifest(snapshot['files'], self.options)
+            self.manifest_cache[languages] = manifest
         return digest({'schema': 'shared-live-index-v1' if self.shared else 'live-index-v1',
                        'root': str(self.root), 'snapshot': snapshot,
-                       'adapters': adapter_manifest(snapshot['files'], self.options),
+                       'adapters': manifest,
                        'embedding': self.embedding})
+
+    def lexical_fallback(self, query, *, budget=8000, path_prefix=None):
+        """Fast local BM25 + literal search while initial vector indexing is still running."""
+        started = time.monotonic()
+        snapshot = self.scan_details(fresh=False)
+        prefix = normalize_path_prefix(path_prefix)
+        query_terms = set(terms(query))
+        quoted, paths, identifiers = extract_literals(query)
+        scored = []
+        for entry in snapshot['files']:
+            check()
+            rel = entry['path']
+            if prefix and not (rel == prefix or rel.startswith(prefix + '/')):
+                continue
+            cached_src = self.source_cache.get(rel)
+            if cached_src is not None and cached_src.sha256 == entry['sha256']:
+                text = cached_src.text
+            else:
+                _, text, reason = read_text(self.root / rel)
+                if reason or not text:
+                    continue
+            lines = text.splitlines()
+            if not lines:
+                continue
+            lower_path = rel.lower()
+            path_bonus = 0.0
+            for lit in paths:
+                if lit in lower_path:
+                    path_bonus += 5.0
+            # Score sliding 60-line windows (step 45) for fast localized snippets.
+            step = 45
+            window = 60
+            for start_idx in range(0, len(lines), step):
+                chunk_lines = lines[start_idx:start_idx + window]
+                chunk = '\n'.join(chunk_lines)
+                chunk_terms = set(terms(rel + ' ' + chunk))
+                overlap = len(query_terms & chunk_terms) if query_terms else 0
+                score = float(overlap) + path_bonus
+                lower_chunk = chunk.lower()
+                for lit in quoted:
+                    if lit in lower_chunk:
+                        score += 8.0
+                for lit in identifiers:
+                    if lit in lower_chunk:
+                        score += 3.0
+                if score > 0:
+                    scored.append((score, rel, start_idx + 1, chunk_lines))
+        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+        import tiktoken
+        enc = tiktoken.get_encoding('cl100k_base')
+        blocks, spent = [], 0
+        per_file = Counter()
+        for _, rel, start_line, chunk_lines in scored:
+            if per_file[rel] >= 3:
+                continue
+            block = 'Path: ' + rel + '\n' + '\n'.join(f'{n}\t{line}' for n, line in enumerate(chunk_lines, start_line)) + '\n'
+            cost = len(enc.encode_ordinary(block))
+            if spent + cost > budget:
+                if spent == 0:
+                    continue
+                break
+            blocks.append(block)
+            spent += cost
+            per_file[rel] += 1
+        raw = '\n'.join(blocks)
+        tokens = len(enc.encode_ordinary(raw)) if raw else 0
+        return raw, {'tokens': tokens, 'elapsedMs': round((time.monotonic() - started) * 1000)}
 
     def start(self):
         self.thread.start()
@@ -280,7 +368,8 @@ class LiveIndex:
                 return None
             if (folder/'unit-shards.json').exists():
                 units = self.unit_store.load(json.loads((folder/'unit-shards.json').read_text()))
-                vectors = self.vector_store.matrix(json.loads((folder/'vector-refs.json').read_text()))
+                vectors = self.vector_store.matrix(json.loads((folder/'vector-refs.json').read_text()),
+                                                   max_resident_bytes=self.max_resident_matrix_bytes)
                 vectors.validate()
             else:
                 # Old generations remain readable; the next update migrates cached vectors.
@@ -409,7 +498,7 @@ class LiveIndex:
             embedded = self._embed_missing(entries, db, vectors, waiting_update=waiting_update, checkpoint=checkpoint)
         self._progress('finalizing')
         references = [vectors[key] for key in keys]
-        matrix = self.vector_store.matrix(references)
+        matrix = self.vector_store.matrix(references, max_resident_bytes=self.max_resident_matrix_bytes)
         engine = self._engine(units, matrix)
         if self.stop_event.is_set() or self.scan(fresh=True) != snapshot:
             raise SourceChanged()

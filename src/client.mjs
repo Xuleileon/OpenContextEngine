@@ -10,11 +10,12 @@ export function clientConfig(environment=process.env) {
   return {baseUrl:url.href.replace(/\/$/,''),apiKey};
 }
 
-export async function search(query,{budget=8000,trace=false,freshnessWaitMs=30000,config=clientConfig(),signal}={}) {
+export async function search(query,{budget=8000,trace=false,freshnessWaitMs=30000,pathPrefix,config=clientConfig(),signal}={}) {
   const started=performance.now();
   const timeout = AbortSignal.timeout(freshnessWaitMs + 60000);
+  const payload = {query,budget,trace,freshnessWaitMs,requestTimeoutMs:freshnessWaitMs+60000,...(pathPrefix ? {pathPrefix} : {})};
   const response=await fetch(`${config.baseUrl}/search`,{method:'POST',redirect:'error',signal:signal ? AbortSignal.any([signal,timeout]) : timeout,
-    headers:{'content-type':'application/json',authorization:`Bearer ${config.apiKey}`},body:JSON.stringify({query,budget,trace,freshnessWaitMs,requestTimeoutMs:freshnessWaitMs+60000})});
+    headers:{'content-type':'application/json',authorization:`Bearer ${config.apiKey}`},body:JSON.stringify(payload)});
   if (!response.ok) {
     if (response.status === 503) {
       const body = await response.json();

@@ -27,6 +27,9 @@ from languages import source_units, adapter_manifest
 
 VERSION = 'structural-units-v2'
 _CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
+_QUOTED_LIT = re.compile(r'["\'“「『]([^"\'”」』\n]{2,80})["\'”」』]')
+_PATH_LIT = re.compile(r'(?:/[A-Za-z0-9_.-]+){2,}|[A-Za-z0-9_-]+\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|sql|vue|json|ya?ml|md)\b')
+_IDENT_LIT = re.compile(r'\b(?:[a-z]+[A-Z][A-Za-z0-9]{2,}|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]{2,}|[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9-]{2,})\b')
 _HTTP_POOL = defaultdict(list)
 _HTTP_POOL_LOCK = threading.Lock()
 _POOL_MAX_IDLE = 16
@@ -45,6 +48,14 @@ def terms(text):
         else:
             tokens.extend(run[i:i+2] for i in range(len(run) - 1))
     return tokens
+
+
+def extract_literals(query):
+    """Extract high-signal quoted strings, paths/filenames, and compound identifiers."""
+    quoted = list(dict.fromkeys(m.strip().lower() for m in _QUOTED_LIT.findall(query) if len(m.strip()) >= 2))[:6]
+    paths = list(dict.fromkeys(m.strip().lower() for m in _PATH_LIT.findall(query)))[:6]
+    identifiers = list(dict.fromkeys(m.lower() for m in _IDENT_LIT.findall(query) if len(m) >= 5))[:8]
+    return quoted, paths, identifiers
 
 
 def _parse_retry_after(headers, fallback):
@@ -213,6 +224,9 @@ class Engine:
             for target in u['edges']:
                 self.incoming[target].append(u['id'])
         self.costs = costs
+        self._lower_paths = [u['path'].lower() for u in units]
+        self._lower_names = [(u.get('name') or '').lower() for u in units]
+        self._lower_texts = [u['text'].lower() for u in units]
         if feature_cache is not None:
             feature_cache.clear()
             feature_cache.update(next_features)
@@ -234,6 +248,32 @@ class Engine:
             ids, tf = np.asarray(matches).T
             idf = math.log(1 + (len(self.units) - len(ids) + .5) / (len(ids) + .5))
             scores[ids] += idf * tf * 2.2 / (tf + 1.2 * (.25 + .75 * self.lengths[ids] / self.average_length))
+        # Exact quoted string, file/API path, and compound identifier boost.
+        quoted, paths, identifiers = extract_literals(query)
+        if quoted or paths or identifiers:
+            for uid in range(len(self.units)):
+                boost = 0.0
+                text_l = self._lower_texts[uid]
+                if quoted:
+                    for lit in quoted:
+                        if lit in text_l:
+                            boost += 6.0
+                if paths:
+                    path_l = self._lower_paths[uid]
+                    for lit in paths:
+                        if lit in path_l:
+                            boost += 4.0
+                        elif lit in text_l:
+                            boost += 2.5
+                if identifiers:
+                    name_l = self._lower_names[uid]
+                    for lit in identifiers:
+                        if lit in name_l:
+                            boost += 3.0
+                        elif lit in text_l:
+                            boost += 1.5
+                if boost:
+                    scores[uid] += boost
         return scores
 
     def rerank(self, query, ids):
