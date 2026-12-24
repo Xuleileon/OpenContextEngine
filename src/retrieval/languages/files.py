@@ -13,7 +13,8 @@ SKIP_DIRS = frozenset({'.git', '.hg', '.svn', 'node_modules', 'vendor', '.venv',
                        '__pycache__', 'dist', 'build', 'target', '.next', '.cache',
                        '.pilot-state', 'runs', '.turbo', '.nuxt', '.svelte-kit',
                        '.parcel-cache', '.pytest_cache', '.mypy_cache', '.ruff_cache',
-                       'coverage', 'storybook-static', 'playwright-report', 'test-results'})
+                       'coverage', 'storybook-static', 'playwright-report', 'test-results',
+                       '.worktrees', 'worktrees'})
 SKIP_SUFFIXES = ('.min.js', '.min.css', '.map', '.pyc', '.pyo', '.so', '.dylib', '.dll',
                  '.exe', '.o', '.a', '.class', '.jar', '.wasm', '.zip', '.gz', '.tar',
                  '.7z', '.rar', '.bz2', '.xz',

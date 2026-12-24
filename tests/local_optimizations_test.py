@@ -392,6 +392,46 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
             finally:
                 mgr.close()
 
+        # 4. Worktrees are excluded; .agents/skills docs stay searchable for doc queries
+        #    but do not crowd out real implementation code on implementation queries.
+        from languages.files import path_exclusion
+        self.assertEqual(path_exclusion('.claude/worktrees/agent-1/server/a.ts'), 'dependency-or-build-directory')
+        self.assertIsNone(path_exclusion('.agents/skills/authz-guide/SKILL.md'))
+        mixed_units = [
+            {'id': i, 'path': f'.agents/skills/guide-{i}/SKILL.md', 'name': f'section_{i}',
+             'symbol': f'.agents/skills/guide-{i}/SKILL.md::section_{i}', 'language': 'text',
+             'kind': 'section', 'start': 1, 'end': 3, 'owner': None, 'edges': [], 'relations': [],
+             'text': f'# 飞书登录鉴权指南 {i}\n飞书动态权限同步说明文档'}
+            for i in range(42)
+        ] + [
+            {'id': 42 + j, 'path': f'server/auth/auth_{j}.ts', 'name': f'syncFeishuAuth{j}',
+             'symbol': f'server/auth/auth_{j}.ts::syncFeishuAuth{j}', 'language': 'typescript',
+             'kind': 'function', 'start': 1, 'end': 4, 'owner': None, 'edges': [], 'relations': [],
+             'text': f'export function syncFeishuAuth{j}(token: string) {{\n  const ok = verify(token);\n  return ok;\n}}'}
+            for j in range(6)
+        ]
+        vecs = np.ones((len(mixed_units), 4), dtype=np.float32)
+        # Make doc embeddings slightly higher so docs would fill top-40 without backfill.
+        vecs[:42] *= 1.2
+        mixed_eng = EvidenceEngine(mixed_units, vecs, 'http://embed',
+                                   {'baseUrl': 'http://rank', 'model': 't', 'apiKey': 'k', 'api': 'rerank-batch'})
+        def doc_bias_model(url, body, *args):
+            if 'input' in body:
+                return {'data': [{'index': i, 'embedding': [1., 0., 0., 0.]} for i in range(len(body['input']))]}
+            return {'results': [{'index': i, 'query_index': q, 'document_index': d,
+                                 'relevance_score': 0.95 if '.agents/' in body['documents'][d] else 0.75}
+                                for i, (q, d) in enumerate(body['pairs'])]}
+        with patch('evidence.post', side_effect=doc_bias_model):
+            impl_ctx, _ = mixed_eng.search(
+                {'intent': '飞书登录鉴权和成员权限同步是怎么做的', 'facets': [{'question': '飞书登录鉴权和成员权限同步是怎么做的', 'terms': []}]},
+                budget=600)
+            self.assertIn('server/auth/auth_0.ts', impl_ctx)
+            self.assertIn('server/auth/auth_5.ts', impl_ctx)
+            doc_ctx, _ = mixed_eng.search(
+                {'intent': '查找飞书鉴权规范文档', 'facets': [{'question': '查找飞书鉴权规范文档', 'terms': []}]},
+                budget=400)
+            self.assertIn('.agents/skills/', doc_ctx)
+
 
 if __name__ == '__main__':
     unittest.main()

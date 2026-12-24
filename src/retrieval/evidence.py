@@ -22,7 +22,8 @@ def source_role(unit):
     path = unit['path'].lower()
     if re.search(r'(^|/)(tests?|__tests__|fixtures)(/|$)|(^|/)test_[^/]+|[._](test|spec)\.', path):
         return 'test'
-    if unit.get('language') == 'text' or re.search(r'(^|/)(docs?|examples?)/|\.(md|rst|txt)$', path):
+    if (unit.get('language') == 'text'
+            or re.search(r'(^|/)(docs?|examples?|\.agents|\.claude|\.cursor|\.codex)/|\.(md|rst|txt)$', path)):
         return 'documentation'
     return 'implementation'
 
@@ -30,7 +31,7 @@ def source_role(unit):
 def requested_role(query):
     if re.search(r'^(?:find|show|locate|list)\s+(?:the\s+)?(?:(?:unit|regression)\s+)?tests?\b|^(?:查找|找到|列出|展示).{0,5}(?:测试|用例)', query, re.I):
         return 'test'
-    if re.search(r'^(?:find|show|locate|list)\s+(?:the\s+)?(?:docs?|documentation|readme)\b|^(?:查找|找到|列出|展示).{0,5}文档', query, re.I):
+    if re.search(r'^(?:find|show|locate|list)\s+(?:the\s+)?(?:docs?|documentation|readme|skill)\b|^(?:查找|找到|列出|展示|看看?).{0,6}(?:文档|指南|规范|skill)|\bSKILL\.md\b', query, re.I):
         return 'documentation'
     return 'implementation'
 
@@ -162,6 +163,7 @@ class EvidenceEngine(Engine):
             raise ValueError('Invalid query embedding vectors')
         dense = self.vectors @ matrix.T
         candidates, recall = set(), []
+        primary = requested_role(plan['intent'])
         for col, query in enumerate(queries):
             check()
             channels = []
@@ -172,6 +174,21 @@ class EvidenceEngine(Engine):
                 # Candidate depth is independent of the response token budget.
                 # Keep global recall and add a separate explicit-language lane.
                 ids = [int(uid) for uid in order[:40] if scores[uid] > 0]
+                # Prevent doc/skill markdown files from crowding out real implementation code.
+                if primary == 'implementation':
+                    doc_count = sum(1 for uid in ids if self.roles[uid] == 'documentation')
+                    if doc_count >= 6:
+                        seen_ids = set(ids)
+                        backfill = []
+                        for uid in order:
+                            u = int(uid)
+                            if scores[u] <= 0:
+                                break
+                            if u not in seen_ids and self.roles[u] == 'implementation':
+                                backfill.append(u)
+                                if len(backfill) >= min(24, doc_count):
+                                    break
+                        ids = ids + backfill
                 if languages:
                     local = [int(uid) for uid in order if scoped[uid] and scores[uid] > 0][:80]
                     ids = list(dict.fromkeys(ids + local))
@@ -195,7 +212,6 @@ class EvidenceEngine(Engine):
                           'elapsedMs': round((time.monotonic() - before) * 1000)})
 
         score(candidates)
-        primary = requested_role(plan['intent'])
         seeds = set()
         for q in range(len(queries)):
             order = sorted(candidates, key=lambda uid: (-scores[q, uid], uid))
@@ -332,6 +348,12 @@ class EvidenceEngine(Engine):
                 pass
             for q in facets:
                 choose(primary_ids, q, 'primary', ceiling * .85)
+            # Fill remaining primary budget with high-relevance primary units before
+            # falling back to mixed docs/tests, so skill/guide docs don't crowd out code.
+            strong_primary = [i for i in primary_ids
+                              if max(scores[q, i] for q in range(len(queries))) >= .35]
+            while choose(strong_primary, phase='primary', limit=ceiling * .85):
+                pass
             if primary == 'implementation' and re.search(r'\btests?\b|测试|回归', intent, re.I):
                 tests = [i for i in candidates if self.roles[i] == 'test']
                 related = [i for i in tests if self.callees[i] & selected_set]
