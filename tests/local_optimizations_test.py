@@ -372,25 +372,21 @@ class ServerConcurrencyAndCacheTests(unittest.TestCase):
             np.testing.assert_array_equal(first, second)
             np.testing.assert_array_equal(first, [[4], [12]])
 
-        # 3. LiveIndex lexical fallback while indexing + snapshot TTL reuse
+        # 3. LiveIndex snapshot TTL reuse (non-strict freshness mode)
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo = base / 'repo'
             repo.mkdir()
             (repo / 'server').mkdir()
             (repo / 'server' / 'handler.ts').write_text('export function handle() {\n  return "暂时没处理成功";\n}\n', encoding='utf-8')
-            (repo / 'client.ts').write_text('export const ok = 1;\n', encoding='utf-8')
             mgr = LiveIndex({
                 'root': str(repo), 'state': str(base / 'state'),
                 'embeddingIdentity': 'https://model.example/v1', 'embeddingUrl': 'http://test/v1',
                 'embeddingKey': 'k', 'reranker': {}, 'strictFreshness': False, 'snapshotCacheSeconds': 5.0,
             })
             try:
-                raw, dbg = mgr.lexical_fallback('哪里返回 "暂时没处理成功"', budget=1000, path_prefix='server')
-                self.assertIn('Path: server/handler.ts', raw)
-                self.assertIn('暂时没处理成功', raw)
-                self.assertNotIn('client.ts', raw)
-                self.assertGreater(dbg['tokens'], 0)
+                snap = mgr.scan(fresh=True)
+                self.assertEqual(len(snap['files']), 1)
                 with patch('live.discover_snapshot', side_effect=AssertionError('Snapshot TTL should reuse scan')):
                     _ = mgr.scan(fresh=True)
             finally:

@@ -16,14 +16,14 @@ import uuid
 
 import numpy as np
 
-from engine import document, post, terms, extract_literals
+from engine import document, post
 from cancellation import check, submit, RequestScope, Cancelled
 from resources import acquire_slot, build_slot
 from storage import VectorStore, UnitStore
 from shared_index import SharedVectorStore
 from languages import adapter_manifest, language_for, source_units
-from languages.files import discover_snapshot, read_text
-from evidence import EvidenceEngine, normalize_path_prefix
+from languages.files import discover_snapshot
+from evidence import EvidenceEngine
 from writer_lock import acquire_writer_lock
 from workspace_gc import WorkspaceGC, register_workspace
 
@@ -188,73 +188,6 @@ class LiveIndex:
                        'root': str(self.root), 'snapshot': snapshot,
                        'adapters': manifest,
                        'embedding': self.embedding})
-
-    def lexical_fallback(self, query, *, budget=8000, path_prefix=None):
-        """Fast local BM25 + literal search while initial vector indexing is still running."""
-        started = time.monotonic()
-        snapshot = self.scan_details(fresh=False)
-        prefix = normalize_path_prefix(path_prefix)
-        query_terms = set(terms(query))
-        quoted, paths, identifiers = extract_literals(query)
-        scored = []
-        for entry in snapshot['files']:
-            check()
-            rel = entry['path']
-            if prefix and not (rel == prefix or rel.startswith(prefix + '/')):
-                continue
-            cached_src = self.source_cache.get(rel)
-            if cached_src is not None and cached_src.sha256 == entry['sha256']:
-                text = cached_src.text
-            else:
-                _, text, reason = read_text(self.root / rel)
-                if reason or not text:
-                    continue
-            lines = text.splitlines()
-            if not lines:
-                continue
-            lower_path = rel.lower()
-            path_bonus = 0.0
-            for lit in paths:
-                if lit in lower_path:
-                    path_bonus += 5.0
-            # Score sliding 60-line windows (step 45) for fast localized snippets.
-            step = 45
-            window = 60
-            for start_idx in range(0, len(lines), step):
-                chunk_lines = lines[start_idx:start_idx + window]
-                chunk = '\n'.join(chunk_lines)
-                chunk_terms = set(terms(rel + ' ' + chunk))
-                overlap = len(query_terms & chunk_terms) if query_terms else 0
-                score = float(overlap) + path_bonus
-                lower_chunk = chunk.lower()
-                for lit in quoted:
-                    if lit in lower_chunk:
-                        score += 8.0
-                for lit in identifiers:
-                    if lit in lower_chunk:
-                        score += 3.0
-                if score > 0:
-                    scored.append((score, rel, start_idx + 1, chunk_lines))
-        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-        import tiktoken
-        enc = tiktoken.get_encoding('cl100k_base')
-        blocks, spent = [], 0
-        per_file = Counter()
-        for _, rel, start_line, chunk_lines in scored:
-            if per_file[rel] >= 3:
-                continue
-            block = 'Path: ' + rel + '\n' + '\n'.join(f'{n}\t{line}' for n, line in enumerate(chunk_lines, start_line)) + '\n'
-            cost = len(enc.encode_ordinary(block))
-            if spent + cost > budget:
-                if spent == 0:
-                    continue
-                break
-            blocks.append(block)
-            spent += cost
-            per_file[rel] += 1
-        raw = '\n'.join(blocks)
-        tokens = len(enc.encode_ordinary(raw)) if raw else 0
-        return raw, {'tokens': tokens, 'elapsedMs': round((time.monotonic() - started) * 1000)}
 
     def start(self):
         self.thread.start()

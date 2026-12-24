@@ -63,13 +63,8 @@ export function createMcpServer(config, {resolveConfig, automatic = false} = {})
         result = await search(query,{budget,freshnessWaitMs:Math.min(freshnessWaitMs,10000),pathPrefix:path_prefix,config:selected,signal:extra.signal});
       }
       if (result.index?.mode !== 'live') throw new Error('This service uses a frozen index; connect to a service started with --root');
-      let warning = result.index.degradedFiles
+      const warning = result.index.degradedFiles
         ? `Note: ${result.index.degradedFiles} file(s) indexed as plain text after syntax errors; inspect index_status for paths and locations.\n\n` : '';
-      if (result.fallback) {
-        const p = result.index.progress;
-        const detail = p?.stage === 'embedding' ? ` (${p.completedDocuments}/${p.totalDocuments} embedded)` : '';
-        warning += `Note: Vector index is still building${detail}. Showing fast local keyword/path matches below; retry search_code once ready for full semantic + call-graph results.\n\n`;
-      }
       return {content:[{type:'text',text:warning + (result.context || 'No matching source context.')}],structuredContent:result};
     } catch (error) {
       if (error.code === 'INDEX_UPDATING') return updatingResult(error);

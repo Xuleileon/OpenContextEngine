@@ -161,7 +161,7 @@ class EvidenceEngine(Engine):
         if matrix.shape != (len(queries), self.vectors.shape[1]) or not np.isfinite(matrix).all():
             raise ValueError('Invalid query embedding vectors')
         dense = self.vectors @ matrix.T
-        candidates, recall, rrf, pinned_lang = set(), [], defaultdict(float), set()
+        candidates, recall = set(), []
         for col, query in enumerate(queries):
             check()
             channels = []
@@ -172,25 +172,12 @@ class EvidenceEngine(Engine):
                 # Candidate depth is independent of the response token budget.
                 # Keep global recall and add a separate explicit-language lane.
                 ids = [int(uid) for uid in order[:40] if scores[uid] > 0]
-                for rank, uid in enumerate(ids):
-                    rrf[uid] += 1.0 / (30.0 + rank)
                 if languages:
-                    local = [int(uid) for uid in order if scoped[uid] and scores[uid] > 0][:40]
-                    for rank, uid in enumerate(local):
-                        rrf[uid] += 1.0 / (30.0 + rank)
-                    pinned_lang.update(local[:24])
+                    local = [int(uid) for uid in order if scoped[uid] and scores[uid] > 0][:80]
                     ids = list(dict.fromkeys(ids + local))
                 candidates.update(ids)
                 channels.append(ids)
             recall.append(channels)
-        # Trim Wave 1 to highest-RRF candidates so remote reranking stays fast without losing top recall.
-        wave1_cap = 80 if languages else 64
-        if len(candidates) > wave1_cap:
-            ranked_wave1 = sorted(candidates, key=lambda uid: (-rrf[uid], uid))
-            kept = set(ranked_wave1[:wave1_cap])
-            if pinned_lang:
-                kept.update(sorted(pinned_lang, key=lambda uid: (-rrf[uid], uid))[:16])
-            candidates = kept
         scores, waves = {}, []
 
         def score(ids):
@@ -225,19 +212,17 @@ class EvidenceEngine(Engine):
                 if neighbor not in candidates and (in_prefix is None or in_prefix[neighbor]):
                     confidence = max(scores[q, uid] for q in range(len(queries)))
                     support[neighbor] = max(support[neighbor], confidence / max(1, len(neighbors)))
-        expanded = sorted(support, key=lambda uid: (-support[uid], uid))[:40]
-        # Merge relevant Wave-1 symbol completions directly into Wave 2 to eliminate a serial 3rd rerank wave.
-        relevant_wave1 = {uid for uid in candidates
-                          if uid in seeds or max(scores[q, uid] for q in range(len(queries))) >= .15}
-        wave1_completions = {i for uid in relevant_wave1 for i in self.bundle(uid, budget)
+        expanded = sorted(support, key=lambda uid: (-support[uid], uid))[:80]
+        # Lossless wave merge: Wave-1 symbol completions do not depend on Wave-2 scores,
+        # so scoring them alongside graph expansion yields the exact same scored set in fewer waves.
+        wave1_completions = {i for uid in candidates for i in self.bundle(uid, budget)
                              if in_prefix is None or in_prefix[i]} - candidates
         wave2 = sorted(set(expanded) | wave1_completions)
         candidates.update(wave2)
         score(wave2)
 
-        # Only fetch sibling chunks for newly expanded high-relevance units (almost always empty).
-        relevant_expanded = {uid for uid in expanded if max(scores[q, uid] for q in range(len(queries))) >= .2}
-        completions = {i for uid in relevant_expanded for i in self.bundle(uid, budget)
+        # Complete any sibling chunks introduced by Wave-2 graph expansion (lossless).
+        completions = {i for uid in expanded for i in self.bundle(uid, budget)
                        if in_prefix is None or in_prefix[i]} - candidates
         if completions:
             score(completions)

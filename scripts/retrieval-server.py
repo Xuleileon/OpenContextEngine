@@ -68,7 +68,6 @@ def serve(config):
     query_cache_size = config.get('queryCacheSize', 64)
     if type(query_cache_size) is not int or not 0 <= query_cache_size <= 512:
         raise ValueError('Query cache size must be an integer from 0 to 512')
-    fallback_on_updating = bool(config.get('fallbackOnUpdating', False))
     query_slots = threading.BoundedSemaphore(query_concurrency)
     slots = threading.BoundedSemaphore(max(16, query_concurrency * 4))
     cache_lock = threading.Lock()
@@ -263,21 +262,6 @@ def serve(config):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except IndexUnavailable as error:
-                if live and fallback_on_updating and error.code == 'INDEX_UPDATING' and wait_ms > 0:
-                    try:
-                        raw, debug = live.lexical_fallback(query, budget=budget, path_prefix=path_prefix or None)
-                        st = live.status()
-                        return self.reply(200, {
-                            'context': raw, 'tokens': debug['tokens'], 'engine': VERSION,
-                            'retrievalMs': debug['elapsedMs'], 'queueMs': 0,
-                            'serverElapsedMs': round((time.monotonic()-start)*1000),
-                            'queryCache': False, 'fallback': True,
-                            'index': {'mode': 'live', 'status': st.get('status', 'updating'),
-                                      'freshness': 'lexical-fallback-while-indexing',
-                                      'progress': st.get('progress'), 'degradedFiles': 0},
-                        })
-                    except Exception:
-                        pass
                 self.reply(503,{'error':str(error),'code':error.code,
                                'retryable':error.code == 'INDEX_UPDATING','index':live.status()})
             except Exception as error:
