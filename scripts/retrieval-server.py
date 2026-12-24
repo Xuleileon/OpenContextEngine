@@ -1,4 +1,5 @@
 """Authenticated, persistent retrieval worker; model inference stays remote."""
+from collections import OrderedDict
 import hashlib
 import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,8 +59,45 @@ def serve(config):
     if not live:
         with urlopen(model_base+'/healthz',timeout=10) as response:
             health['reranker'] = json.load(response)
-    lock = threading.Lock()
-    slots = threading.BoundedSemaphore(16)
+    query_concurrency = config.get('queryConcurrency', 4)
+    if type(query_concurrency) is not int or not 1 <= query_concurrency <= 16:
+        raise ValueError('Query concurrency must be an integer from 1 to 16')
+    queue_wait_seconds = float(config.get('queueWaitSeconds', 60))
+    if not 1 <= queue_wait_seconds <= 180:
+        raise ValueError('Query queue wait must be between 1 and 180 seconds')
+    query_cache_size = config.get('queryCacheSize', 64)
+    if type(query_cache_size) is not int or not 0 <= query_cache_size <= 512:
+        raise ValueError('Query cache size must be an integer from 0 to 512')
+    query_slots = threading.BoundedSemaphore(query_concurrency)
+    slots = threading.BoundedSemaphore(max(16, query_concurrency * 4))
+    cache_lock = threading.Lock()
+    query_cache = OrderedDict()
+    cache_identity = [None]
+
+    def cache_get(identity, query, budget):
+        if query_cache_size <= 0:
+            return None
+        key = (identity, query, budget)
+        with cache_lock:
+            if cache_identity[0] != identity:
+                return None
+            hit = query_cache.get(key)
+            if hit is not None:
+                query_cache.move_to_end(key)
+            return hit
+
+    def cache_put(identity, query, budget, raw, debug):
+        if query_cache_size <= 0:
+            return
+        key = (identity, query, budget)
+        with cache_lock:
+            if cache_identity[0] != identity:
+                query_cache.clear()
+                cache_identity[0] = identity
+            query_cache[key] = (raw, debug)
+            query_cache.move_to_end(key)
+            while len(query_cache) > query_cache_size:
+                query_cache.popitem(last=False)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -148,18 +186,46 @@ def serve(config):
             scope = RequestScope(request_ms/1000, self.connection)
             scope.__enter__()
             try:
-                while not acquired:
-                    check()
-                    acquired = lock.acquire(timeout=.05)
-                    if not acquired and time.monotonic()-start >= 30:
-                        return self.reply(429, {'error': 'Retrieval queue wait exceeded 30 seconds; retry later'})
-                check()
                 if live:
                     live.enter_query()
                     using_index = True
-                queued = round((time.monotonic()-start)*1000)
+                # Wait for index readiness before occupying a search execution slot
+                # so concurrent cold-start queries wait together instead of timing out.
                 generation = live.current(wait_ms/1000) if live else None
                 engine = generation.engine if live else retrieval
+                use_cache = bool(live and engine is not None and not body.get('trace') and query_cache_size > 0)
+                cached = cache_get(generation.identity, query, budget) if use_cache else None
+                if cached is not None:
+                    raw, debug = cached
+                    check()
+                    live.verify(generation)
+                    response = {'context':raw,'tokens':debug['tokens'],'engine':VERSION,
+                        'retrievalMs':0,'queueMs':0,
+                        'serverElapsedMs':round((time.monotonic()-start)*1000),'queryCache':True,
+                        'index': {'mode':'live','identity':generation.identity,'freshness':'verified-after-search',
+                                  'completedAt':generation.info['completedAt'],
+                                  'degradedFiles':generation.info.get('degradedFiles', 0)}}
+                    return self.reply(200,response)
+                queue_start = time.monotonic()
+                while not acquired:
+                    check()
+                    acquired = query_slots.acquire(timeout=.05)
+                    if not acquired and time.monotonic()-queue_start >= queue_wait_seconds:
+                        return self.reply(429, {'error': f'Retrieval queue wait exceeded {queue_wait_seconds:g} seconds; retry later'})
+                check()
+                queued = round((time.monotonic()-queue_start)*1000)
+                cached = cache_get(generation.identity, query, budget) if use_cache else None
+                if cached is not None:
+                    raw, debug = cached
+                    check()
+                    live.verify(generation)
+                    response = {'context':raw,'tokens':debug['tokens'],'engine':VERSION,
+                        'retrievalMs':0,'queueMs':queued,
+                        'serverElapsedMs':round((time.monotonic()-start)*1000),'queryCache':True,
+                        'index': {'mode':'live','identity':generation.identity,'freshness':'verified-after-search',
+                                  'completedAt':generation.info['completedAt'],
+                                  'degradedFiles':generation.info.get('degradedFiles', 0)}}
+                    return self.reply(200,response)
                 if engine is None:
                     raw,debug = '', {'tokens':0,'elapsedMs':0}
                 else:
@@ -167,6 +233,8 @@ def serve(config):
                 check()
                 if live:
                     live.verify(generation)
+                if use_cache:
+                    cache_put(generation.identity, query, budget, raw, debug)
                 response = {'context':raw,'tokens':debug['tokens'],'engine':VERSION,
                     'retrievalMs':debug['elapsedMs'],'queueMs':queued,
                     'serverElapsedMs':round((time.monotonic()-start)*1000),'queryCache':False,
@@ -192,10 +260,10 @@ def serve(config):
                 self.reply(502,{'error':'Retrieval or model request failed'})
             finally:
                 scope.__exit__(None, None, None)
+                if acquired:
+                    query_slots.release()
                 if using_index:
                     live.leave_query()
-                if acquired:
-                    lock.release()
                 slots.release()
                 if shared:
                     shared.leave()

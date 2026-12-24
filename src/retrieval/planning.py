@@ -11,5 +11,5 @@ def plan_query(query):
     actionable = [part for part in parts if not re.match(r'^(when|if|after|before|unless|given)\b', part, re.I)
                   and not (part.endswith('时') and not re.search(r'如何|怎么|哪里|怎样', part))]
     facets = actionable if 1 < len(actionable) <= 4 else [query]
-    return {'intent': query, 'facets': [{'question': part, 'terms': re.findall(r'[A-Za-z][A-Za-z0-9_]*', part)}
+    return {'intent': query, 'facets': [{'question': part, 'terms': re.findall(r'[A-Za-z][A-Za-z0-9_]*|[\u4e00-\u9fff]{2,}', part)}
                                       for part in facets]}

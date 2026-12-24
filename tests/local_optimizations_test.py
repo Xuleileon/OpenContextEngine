@@ -1,0 +1,327 @@
+"""Regressions for Chinese BM25 terms, HTTP keep-alive/retry, concurrent search, and query cache."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src' / 'retrieval'))
+
+from engine import Engine, terms, post, _HTTP_POOL, _HTTP_POOL_LOCK
+from planning import plan_query
+
+
+class ChineseTermsAndPlanningTests(unittest.TestCase):
+    def test_terms_keeps_english_and_indexes_chinese_bigrams(self):
+        self.assertEqual(terms('getUser_id std2'), ['get', 'user', 'id', 'std2'])
+        cn = terms('暂时没处理成功')
+        self.assertEqual(cn, ['暂时', '时没', '没处', '处理', '理成', '成功'])
+        mixed = terms('检查项 std 挪到另一项')
+        self.assertIn('std', mixed)
+        self.assertIn('检查', mixed)
+        self.assertIn('挪到', mixed)
+        self.assertIn('一项', mixed)
+        self.assertEqual(terms('空'), ['空'])
+
+    def test_lexical_search_matches_chinese_ui_text(self):
+        units = [
+            {'id': 0, 'path': 'a.ts', 'name': 'ok', 'language': 'typescript', 'start': 1, 'edges': [],
+             'text': 'return "保存完成";'},
+            {'id': 1, 'path': 'b.ts', 'name': 'fail', 'language': 'typescript', 'start': 1, 'edges': [],
+             'text': 'throw new Error("暂时没处理成功");'},
+            {'id': 2, 'path': 'c.ts', 'name': 'move', 'language': 'typescript', 'start': 1, 'edges': [],
+             'text': 'const label = "挪到另一项";'},
+        ]
+        engine = Engine(units, np.zeros((3, 4), dtype=np.float32), 'http://embed', {})
+        scores = engine.lexical('暂时没处理成功')
+        self.assertGreater(scores[1], 0)
+        self.assertEqual(scores[0], 0)
+        self.assertEqual(scores[2], 0)
+        move_scores = engine.lexical('怎么挪到另一项')
+        self.assertGreater(move_scores[2], 0)
+        self.assertEqual(move_scores[1], 0)
+
+    def test_plan_query_extracts_chinese_terms(self):
+        plan = plan_query('检查项的标准 std 从哪里来，以及如何挪到另一项？')
+        joined = [t for f in plan['facets'] for t in f['terms']]
+        self.assertIn('std', joined)
+        self.assertTrue(any('挪到另一项' in t for t in joined))
+
+
+class HttpPoolAndRetryTests(unittest.TestCase):
+    def setUp(self):
+        with _HTTP_POOL_LOCK:
+            for bucket in _HTTP_POOL.values():
+                for _, conn in bucket:
+                    conn.close()
+            _HTTP_POOL.clear()
+
+    def tearDown(self):
+        with _HTTP_POOL_LOCK:
+            for bucket in _HTTP_POOL.values():
+                for _, conn in bucket:
+                    conn.close()
+            _HTTP_POOL.clear()
+
+    def test_keep_alive_reuses_socket_and_retries_429_and_503(self):
+        state = {'calls': 0, 'ports': [], 'close_next': False}
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                _ = self.rfile.read(length)
+                with lock:
+                    state['calls'] += 1
+                    n = state['calls']
+                    state['ports'].append(self.client_address[1])
+                    close_now = state['close_next']
+                    state['close_next'] = False
+                if n == 3:
+                    body = b'{"error":"rate limited"}'
+                    self.send_response(429)
+                    self.send_header('Retry-After', '0.2')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if n == 4:
+                    body = b'{"error":"unavailable"}'
+                    self.send_response(503)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({'ok': True, 'call': n}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                if close_now:
+                    self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/v1/embeddings'
+            r1 = post(url, {'input': ['a']}, 'k', timeout=5)
+            r2 = post(url, {'input': ['b']}, 'k', timeout=5)
+            self.assertEqual((r1['call'], r2['call']), (1, 2))
+            self.assertEqual(state['ports'][0], state['ports'][1], 'Expected keep-alive socket reuse')
+            r3 = post(url, {'input': ['c']}, 'k', timeout=5)
+            self.assertEqual(r3['call'], 5)
+            self.assertEqual(state['calls'], 5)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_non_retryable_400_fails_immediately(self):
+        calls = {'n': 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                calls['n'] += 1
+                self.send_response(400)
+                self.send_header('Content-Length', '2')
+                self.end_headers()
+                self.wfile.write(b'{}')
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(HTTPError) as ctx:
+                post(f'http://127.0.0.1:{server.server_port}/v1/embeddings', {'x': 1}, 'k', timeout=5)
+            self.assertEqual(ctx.exception.code, 400)
+            self.assertEqual(calls['n'], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_stale_pooled_socket_reconnects_transparently(self):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f'http://127.0.0.1:{server.server_port}/v1/embeddings'
+            self.assertEqual(post(url, {'x': 1}, 'k', timeout=5), {'ok': True})
+            # Simulate remote server dropping the idle pooled socket.
+            with _HTTP_POOL_LOCK:
+                for bucket in _HTTP_POOL.values():
+                    for _, conn in bucket:
+                        conn.sock.close()
+            self.assertEqual(post(url, {'x': 2}, 'k', timeout=5), {'ok': True})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class ServerConcurrencyAndCacheTests(unittest.TestCase):
+    def test_concurrent_cold_start_searches_and_query_cache(self):
+        import importlib.util
+        import tempfile
+        import urllib.request
+        from types import SimpleNamespace
+
+        spec = importlib.util.spec_from_file_location('retrieval_server_opt', ROOT / 'scripts' / 'retrieval-server.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        barrier = threading.Barrier(4)
+        ready_event = threading.Event()
+        search_calls = {'n': 0}
+        call_lock = threading.Lock()
+        current_id = {'id': 'gen-1'}
+
+        class FakeEngine:
+            def search(self, plan, budget=8000):
+                with call_lock:
+                    search_calls['n'] += 1
+                barrier.wait(timeout=5)
+                return f"hit:{plan['intent']}", {'tokens': 12, 'elapsedMs': 5}
+
+        class FakeLive:
+            building = False
+
+            def start(self):
+                return self
+
+            def enter_query(self):
+                pass
+
+            def leave_query(self):
+                pass
+
+            def current(self, timeout=30):
+                if not ready_event.wait(timeout):
+                    raise RuntimeError('index not ready')
+                return SimpleNamespace(
+                    identity=current_id['id'],
+                    engine=FakeEngine(),
+                    info={'completedAt': 1.0, 'degradedFiles': 0},
+                )
+
+            def verify(self, generation):
+                if generation.identity != current_id['id']:
+                    raise mod.IndexUnavailable('changed')
+
+            def status(self):
+                return {'status': 'ready'}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            port_holder = {}
+            original_print = print
+
+            def capture_print(*args, **kwargs):
+                if args:
+                    try:
+                        data = json.loads(args[0])
+                        if 'listening' in data:
+                            port_holder['url'] = data['listening']
+                            return
+                    except Exception:
+                        pass
+                original_print(*args, **kwargs)
+
+            cfg = {
+                'root': tmp,
+                'state': tmp,
+                'serviceKey': 'secret-key',
+                'port': 0,
+                'reranker': {'baseUrl': 'http://127.0.0.1:1/v1'},
+                'queryConcurrency': 4,
+                'queueWaitSeconds': 10,
+                'queryCacheSize': 8,
+            }
+            with patch.object(mod, 'LiveIndex', return_value=FakeLive()), patch('builtins.print', side_effect=capture_print):
+                server_thread = threading.Thread(target=mod.serve, args=(cfg,), daemon=True)
+                server_thread.start()
+                deadline = time.monotonic() + 5
+                while 'url' not in port_holder and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn('url', port_holder)
+
+                def do_search(query):
+                    req = urllib.request.Request(
+                        port_holder['url'] + '/search',
+                        data=json.dumps({'query': query, 'budget': 1000, 'freshnessWaitMs': 5000}).encode(),
+                        headers={'Content-Type': 'application/json', 'Authorization': 'Bearer secret-key'},
+                        method='POST',
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return resp.status, json.loads(resp.read())
+
+                results = []
+                def worker(q):
+                    results.append(do_search(q))
+
+                threads = [threading.Thread(target=worker, args=(f'q{i}',)) for i in range(4)]
+                for t in threads:
+                    t.start()
+                # Release index build after all 4 requests are waiting in parallel.
+                time.sleep(0.15)
+                ready_event.set()
+                for t in threads:
+                    t.join(timeout=10)
+
+                self.assertEqual(len(results), 4)
+                for status, body in results:
+                    self.assertEqual(status, 200)
+                    self.assertFalse(body['queryCache'])
+                self.assertEqual(search_calls['n'], 4)
+
+                # Repeating a query under the same generation hits the LRU cache.
+                status, cached = do_search('q0')
+                self.assertEqual(status, 200)
+                self.assertTrue(cached['queryCache'])
+                self.assertEqual(cached['context'], 'hit:q0')
+                self.assertEqual(search_calls['n'], 4)
+
+                # Changing generation identity invalidates the cache.
+                current_id['id'] = 'gen-2'
+                barrier = threading.Barrier(1)
+                status, fresh = do_search('q0')
+                self.assertEqual(status, 200)
+                self.assertFalse(fresh['queryCache'])
+                self.assertEqual(search_calls['n'], 5)
+
+
+if __name__ == '__main__':
+    unittest.main()

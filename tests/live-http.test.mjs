@@ -165,7 +165,7 @@ test('Managed workers can parse JavaScript when the desktop client PATH does not
     assert.match(result.context,/desktop-path-ready/);
   });
 
-test('A concurrent search can queue longer than five seconds behind model retrieval',
+test('Concurrent searches run in parallel without blocking behind model retrieval',
   {skip:!python, timeout:20000}, async t => {
     const {root,config,hooks} = await fixture(t);
     await writeFile(join(root, 'main.py'), 'def persist():\n    return "queued_result"\n');
@@ -178,11 +178,11 @@ test('A concurrent search can queue longer than five seconds behind model retrie
     };
     const first = search('find persist', {config, freshnessWaitMs:5000});
     await started;
-    const second = search('find persist', {config, freshnessWaitMs:5000});
+    const second = search('find persist again', {config, freshnessWaitMs:5000});
     const [a, b] = await Promise.all([first, second]);
     assert.match(a.context, /queued_result/);
     assert.match(b.context, /queued_result/);
-    assert.ok(b.queueMs >= 5000, b.queueMs);
+    assert.ok(b.queueMs < 1000, b.queueMs);
   });
 
 test('Default HTTP, client and MCP budgets return 8k evidence while explicit 4k remains supported',

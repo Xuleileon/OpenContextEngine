@@ -3,10 +3,13 @@
 AST spans, conservative static links, lexical/dense fusion, facet reranking and
 whole-span packing are repository independent. No evaluation labels are read.
 """
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 import hashlib
 import http.client
+import random
 import socket
+import ssl
+import threading
 from urllib.parse import urlsplit
 from urllib.error import HTTPError
 from cancellation import check, current
@@ -23,11 +26,79 @@ import tiktoken
 from languages import source_units, adapter_manifest
 
 VERSION = 'structural-units-v2'
+_CJK_RUN = re.compile(r'[\u4e00-\u9fff]+')
+_HTTP_POOL = defaultdict(list)
+_HTTP_POOL_LOCK = threading.Lock()
+_POOL_MAX_IDLE = 16
+_POOL_IDLE_TTL = 45.0
+_RETRYABLE_STATUS = {429, 502, 503, 504}
+_MAX_ATTEMPTS = 3
 
 
 def terms(text):
     text = re.sub(r'([a-z])([A-Z])', r'\1 \2', text)
-    return re.findall(r'[a-z][a-z0-9]+', text.lower().replace('_', ' '))
+    tokens = re.findall(r'[a-z][a-z0-9]+', text.lower().replace('_', ' '))
+    # Include overlapping CJK bigrams so Chinese strings/comments participate in BM25.
+    for run in _CJK_RUN.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.extend(run[i:i+2] for i in range(len(run) - 1))
+    return tokens
+
+
+def _parse_retry_after(headers, fallback):
+    value = headers.get('Retry-After') if headers else None
+    if value:
+        try:
+            return min(8.0, max(0.2, float(value)))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _checkout_connection(target, timeout):
+    key = (target.scheme, target.hostname, target.port)
+    now = time.monotonic()
+    while True:
+        with _HTTP_POOL_LOCK:
+            bucket = _HTTP_POOL.get(key)
+            entry = bucket.pop() if bucket else None
+        if entry is None:
+            break
+        used_at, conn = entry
+        if now - used_at >= _POOL_IDLE_TTL or conn.sock is None:
+            conn.close()
+            continue
+        try:
+            conn.timeout = timeout
+            conn.sock.settimeout(timeout)
+            return key, conn, True
+        except OSError:
+            conn.close()
+    cls = http.client.HTTPSConnection if target.scheme == 'https' else http.client.HTTPConnection
+    return key, cls(target.hostname, target.port, timeout=timeout), False
+
+
+def _checkin_connection(key, conn):
+    if conn.sock is None:
+        conn.close()
+        return
+    with _HTTP_POOL_LOCK:
+        bucket = _HTTP_POOL[key]
+        if len(bucket) >= _POOL_MAX_IDLE:
+            conn.close()
+            return
+        bucket.append((time.monotonic(), conn))
+
+
+def _wait_retry(scope, delay):
+    if scope:
+        if scope.cancelled.wait(delay):
+            check()
+    else:
+        time.sleep(delay)
+    check()
 
 
 def post(url, payload, key='local-only', timeout=120):
@@ -36,36 +107,75 @@ def post(url, payload, key='local-only', timeout=120):
     if target.scheme not in ('http', 'https'):
         raise ValueError('Unsupported model URL')
     scope = current()
-    remaining = min(timeout, max(.01, scope.deadline-time.monotonic())) if scope else timeout
-    connection = (http.client.HTTPSConnection if target.scheme == 'https' else http.client.HTTPConnection)(
-        target.hostname, target.port, timeout=remaining)
-    unregister = lambda: None
-    try:
-        connection.connect()
-        sock = connection.sock
-        def interrupt():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        if scope:
-            unregister = scope.register(interrupt)
+    path = (target.path or '/') + ('?'+target.query if target.query else '')
+    body = json.dumps(payload).encode()
+    headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer '+key, 'Connection': 'keep-alive'}
+    for attempt in range(_MAX_ATTEMPTS):
         check()
-        path = (target.path or '/') + ('?'+target.query if target.query else '')
-        connection.request('POST', path, json.dumps(payload).encode(), {
-            'Content-Type': 'application/json', 'Authorization': 'Bearer '+key})
-        response = connection.getresponse()
-        if not 200 <= response.status < 300:
-            raise HTTPError(url, response.status, response.reason, response.headers, None)
-        result = json.loads(response.read())
-        check()
-        return result
-    except Exception:
-        check()
-        raise
-    finally:
-        unregister()
-        connection.close()
+        remaining = min(timeout, max(.01, scope.deadline-time.monotonic())) if scope else timeout
+        pool_key, connection, reused = _checkout_connection(target, remaining)
+        unregister = lambda: None
+        interrupted = [False]
+        keep = False
+        try:
+            if connection.sock is None:
+                connection.connect()
+            sock = connection.sock
+            def interrupt():
+                interrupted[0] = True
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            if scope:
+                unregister = scope.register(interrupt)
+            check()
+            connection.request('POST', path, body, headers)
+            response = connection.getresponse()
+            raw = response.read()
+            if not 200 <= response.status < 300:
+                status = response.status
+                reason = response.reason
+                resp_headers = response.headers
+                if status in _RETRYABLE_STATUS and attempt + 1 < _MAX_ATTEMPTS and not interrupted[0]:
+                    fallback = 0.5 * (2 ** attempt) + random.uniform(0, 0.25)
+                    delay = _parse_retry_after(resp_headers, fallback)
+                    left = (scope.deadline - time.monotonic()) if scope else timeout
+                    if left > delay + 0.5:
+                        unregister()
+                        connection.close()
+                        _wait_retry(scope, delay)
+                        continue
+                raise HTTPError(url, status, reason, resp_headers, None)
+            result = json.loads(raw)
+            check()
+            keep = not interrupted[0] and not response.will_close
+            return result
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError):
+            check()
+            if interrupted[0] or attempt + 1 >= _MAX_ATTEMPTS:
+                raise
+            # A pooled keep-alive socket can be closed by the remote edge; reconnect immediately.
+            if not reused:
+                delay = 0.3 * (2 ** attempt) + random.uniform(0, 0.15)
+                left = (scope.deadline - time.monotonic()) if scope else timeout
+                if left <= delay + 0.5:
+                    raise
+                unregister()
+                connection.close()
+                _wait_retry(scope, delay)
+        except ssl.SSLError:
+            check()
+            raise
+        except Exception:
+            check()
+            raise
+        finally:
+            unregister()
+            if keep:
+                _checkin_connection(pool_key, connection)
+            else:
+                connection.close()
 
 
 def document(u, limit=2200):
